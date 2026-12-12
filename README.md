@@ -3,7 +3,21 @@
 A module for [gothi](https://github.com/n900-resurrection/n900-gothi) on the Nokia N900: it records the Wi-Fi networks you pass, each with the place where
 its signal was the strongest. **Passive only**: it lists what access points announce, never connects, never sends anything and never uploads.
 
-Status: the store, the exports (WiGLE CSV, KML) and the background session work; **there are no screens yet** (see the issues). Not yet tried outdoors.
+Status: the store, the exports (WiGLE CSV, KML), the background session and the screens in gothi work. Not yet tried outdoors.
+
+In gothi: **Modules / Wardriving**.
+
+| screen | what it does |
+|---|---|
+| Session | OK starts and stops; live counters. While stopped, Up / Down set the time between scans (5 to 10 s) |
+| Statistics | open and hidden networks, by security, by channel, the strongest signal |
+| New networks | how the number of new networks grew during the last session |
+| Networks | the stored networks, the last heard first, with a detail |
+| Export | WiGLE CSV or KML into `~/MyDocs/gothi/wardrive/` |
+
+A scan may disturb a connected Wi-Fi. The session goes on when gothi is closed, so stop it when you are done.
+
+From a shell:
 
 ```bash
 # on the phone, as the normal user

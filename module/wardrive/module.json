@@ -1,0 +1,15 @@
+{
+  "title": "Wardriving",
+  "type": "python",
+  "entry": "module.py",
+  "requires": [
+    "/opt/gothi/modules/gps-track/recorder.py"
+  ],
+  "deed": "wardrive_view",
+  "deeds": {
+    "wardrive_view": {"group": "modules", "xp": 1},
+    "wardrive_network": {"group": "modules", "xp": 1},
+    "wardrive_session": {"group": "modules", "xp": 5},
+    "wardrive_export": {"group": "modules", "xp": 2}
+  }
+}

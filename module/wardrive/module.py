@@ -1,0 +1,329 @@
+"""Wardriving for gothi (docs/wardriving.md, step 3): the screens. The session itself (wardrive_run.py) runs in the background, so it goes on when gothi is
+closed and the screen is off; here it is started and stopped, its counters are shown, and the stored networks (wardrive_store.py) are shown and exported.
+Passive only. The list of networks and places is personal data: an export is written only when asked, nothing is sent anywhere."""
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+from gothi import keys
+from gothi.apps import Message
+from gothi.sensors import trace
+from gothi.ui import Menu, Scene, ScrollView
+
+import wardrive_run as run
+import wardrive_store as store
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIST_MAX = 100                  # rows of the list of networks, the last heard first
+
+
+def _thread(fn):
+    threading.Thread(target=fn, daemon=True).start()
+
+
+def run_session(command):
+    """start / stop as a separate process: a fork inside gothi, which has threads and SDL, is not a good idea."""
+    try:
+        p = subprocess.run([sys.executable or "python3", os.path.join(HERE, "wardrive_run.py"), command], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, start_new_session=True)
+        return p.returncode
+    except (OSError, subprocess.SubprocessError):
+        return 1
+
+
+def db_path():
+    return os.environ.get("GOTHI_WARDRIVE_DB") or store.default_path()
+
+
+def load_rows(path=None):
+    """All stored networks; [] before the first session, None when the database cannot be read (the session is writing it just now)."""
+    path = path or db_path()
+    if not os.path.exists(path):
+        return []
+    try:
+        s = store.Store(path)
+        try:
+            return s.rows()
+        finally:
+            s.close()
+    except sqlite3.Error:
+        return None
+
+
+def fmt_dur(seconds):
+    s = max(0, int(seconds))
+    return "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
+
+
+class Control:
+    """What the screens know about the session: its state file once a second, and the commands to start and stop it (in a thread)."""
+
+    def __init__(self, run_cmd=run_session, spawn=_thread, clock=time.time, pid=None):
+        self.run_cmd, self.spawn, self.clock = run_cmd, spawn, clock
+        self.pid = pid or run.read_pid
+        self.st, self.track = {}, {}
+        self.running = False
+        self.busy = None                 # "starting" / "stopping" while a command runs
+        self.failed = False
+        self.checked = None
+        self.refresh(force=True)
+
+    def refresh(self, force=False):
+        now = self.clock()
+        if not force and self.checked is not None and now - self.checked < 1.0:
+            return False
+        self.checked = now
+        self.running = self.pid() is not None
+        self.st = run.read_json(run.status_file())
+        self.track = run.read_json(os.path.join(run.state_dir(), "gps-track.json"))
+        return True
+
+    def start(self):
+        self._go("start", "starting")
+
+    def stop(self):
+        self._go("stop", "stopping")
+
+    def _go(self, command, busy):
+        if self.busy:
+            return
+        self.busy, self.failed = busy, False
+        self.spawn(lambda: self._cmd(command))
+
+    def _cmd(self, command):
+        try:
+            self.failed = self.run_cmd(command) != 0
+        finally:
+            self.busy = None
+            self.refresh(force=True)
+
+
+class Session(Scene):
+    """Start and stop (OK) and the live counters. While stopped, Up/Down set the time between two scans."""
+    title = "Wardriving"
+
+    def __init__(self, ctl):
+        self.ctl = ctl
+        self.was_running = ctl.running
+        self.seen_new = ctl.st.get("new", 0) if ctl.running else 0
+
+    def tick(self, now, gothi):
+        self.ctl.refresh()
+        new = self.ctl.st.get("new", 0)
+        if self.ctl.running:
+            if new > self.seen_new:
+                gothi.deed("wardrive_network")          # once for what one look found, not once per network
+            self.seen_new = new
+        elif self.was_running and new:
+            gothi.deed("wardrive_session")
+        self.was_running = self.ctl.running
+
+    def key(self, k, gothi):
+        ctl = self.ctl
+        if k == keys.OK:
+            if ctl.running or ctl.busy == "stopping":
+                ctl.stop()
+            else:
+                self.seen_new = 0
+                ctl.start()
+        elif k in (keys.UP, keys.DOWN) and not ctl.running and not ctl.busy:
+            run.set_period(run.period() + (1 if k == keys.UP else -1))
+        elif k in (keys.BACK, keys.LEFT):
+            gothi.pop()
+
+    def on_tap(self, x, y, gothi):
+        self.key(keys.OK, gothi)
+
+    def lines(self):
+        ctl, st = self.ctl, self.ctl.st
+        if ctl.running:
+            place = "position ok" if st.get("fix") else "no position"
+            if ctl.track.get("running") and ctl.track.get("distance") is not None:
+                d = ctl.track["distance"]
+                place += "  " + ("%.0f m" % d if d < 1000 else "%.2f km" % (d / 1000.0))
+            r = ["new %d, total %d" % (st.get("new", 0), st.get("networks", 0)), "heard now %d" % st.get("heard", 0), place]
+        else:
+            r = ["scan every %d s" % run.period(), "may disturb Wi-Fi", "OK = start"]
+            if ctl.failed:
+                r[1] = "it did not start"
+            elif st.get("scans"):
+                r[1] = "last: %d new" % st.get("new", 0)
+        if st.get("error"):
+            r.append(st["error"][:21])
+        return r
+
+    def draw(self, c, gothi):
+        ctl = self.ctl
+        c.text(2, 2, self.title)
+        c.hline(0, 9, c.w)
+        if ctl.busy:
+            c.text(3, 14, "...", scale=2)
+            c.text(4, 36, ctl.busy)
+            return
+        c.text(3, 13, "REC" if ctl.running else "STOP", scale=2)
+        if ctl.running:
+            el = fmt_dur(ctl.clock() - ctl.st.get("started", ctl.clock()))
+            c.text(c.w - 3 - c.text_width(el), 16, el)
+        for i, ln in enumerate(self.lines()):
+            y = 28 + i * 9
+            if y + 6 > c.h:
+                break
+            c.text(4, y, ln)
+
+
+class Statistics(ScrollView):
+    title = "Statistics"
+
+    def __init__(self):
+        super().__init__()
+        self.data = load_rows()
+
+    def rows(self, gothi):
+        if self.data is None:
+            return ["database busy,", "open again"]
+        if not self.data:
+            return ["nothing stored yet"]
+        s = store.stats(self.data)
+        r = ["networks %d" % s["count"], "with position %d" % s["placed"], "hidden %d" % s["hidden"],
+             "open %d (%d%%)" % (s["open"], round(100.0 * s["open"] / s["count"])), ("bar", s["open"] / s["count"])]
+        if s["strongest"] is not None:
+            r.append("strongest %d dBm" % s["strongest"])
+        r.append("by security:")
+        r += [" %s %d" % (k, v) for k, v in sorted(s["security"].items(), key=lambda kv: (-kv[1], kv[0]))]
+        r.append("by channel:")
+        top = max(s["channels"].values())
+        for ch, n in sorted(s["channels"].items()):
+            r += [" ch %d: %d" % (ch, n), ("bar", n / top)]
+        return r
+
+
+def growth(rows, started, until, width):
+    """The number of networks first seen since `started`, as `width` values from `started` to `until`."""
+    first = sorted(r["first_seen"] for r in rows if r["first_seen"] >= int(started))
+    span = max(1.0, until - started)
+    out, i = [], 0
+    for x in range(width):
+        t = started + span * (x + 1) / width
+        while i < len(first) and first[i] <= t:
+            i += 1
+        out.append(i)
+    return out
+
+
+class Growth(Scene):
+    """How the number of new networks grew during the last (or the running) session."""
+    title = "New networks"
+    WIDTH = 120
+
+    def __init__(self, ctl):
+        self.ctl = ctl
+        self.values, self.span = [], 0
+        self.loaded = None
+
+    def tick(self, now, gothi):
+        self.ctl.refresh()
+        if self.loaded is None or (self.ctl.running and now - self.loaded >= 5):
+            self.load(now)
+
+    def load(self, now):
+        self.loaded = now
+        st, rows = self.ctl.st, load_rows()
+        if rows is None or not st.get("started"):
+            return
+        until = self.ctl.clock() if self.ctl.running else st.get("updated", st["started"])
+        self.span = until - st["started"]
+        self.values = growth(rows, st["started"], until, self.WIDTH)
+
+    def key(self, k, gothi):
+        if k in (keys.BACK, keys.LEFT, keys.OK):
+            gothi.pop()
+
+    def on_tap(self, x, y, gothi):
+        gothi.pop()
+
+    def draw(self, c, gothi):
+        if self.loaded is None:
+            self.load(self.ctl.clock())
+        c.text(2, 2, self.title)
+        c.hline(0, 9, c.w)
+        if not self.values:
+            c.text(4, 20, "no session yet")
+            return
+        top = max(1, self.values[-1])
+        trace(c, self.values, 4, 20, c.w - 8, c.h - 30, 0, top)
+        c.text(4, 12, "%d" % self.values[-1])
+        d = fmt_dur(self.span)
+        c.text(c.w - 3 - c.text_width(d), c.h - 7, d)
+
+
+def name_of(r):
+    return r["ssid"] or "(hidden)"
+
+
+class Detail(ScrollView):
+    def __init__(self, r):
+        super().__init__()
+        self.r = r
+        self.title = name_of(r)[:20]
+
+    def rows(self, gothi):
+        r = self.r
+        stamp = lambda t: time.strftime("%d.%m. %H:%M", time.localtime(t))
+        out = [r["bssid"], "%s, channel %d" % (r["security"], r["channel"])]
+        if r["best_signal"] is not None:
+            out.append("best %d dBm" % r["best_signal"])
+        if r["lat"] is None:
+            out.append("no position")
+        else:
+            out.append("position stored" if r["accuracy"] is None else "position +-%.0f m" % r["accuracy"])
+        out += ["seen %d times" % r["seen"], "first " + stamp(r["first_seen"]), "last  " + stamp(r["last_seen"])]
+        return out
+
+
+class Networks(Menu):
+    """The stored networks, the last heard first; OK shows one."""
+
+    def __init__(self):
+        rows = load_rows()
+        if rows is None:
+            items = [("busy, open again", lambda g: Message("Networks", ["the session is", "writing just now"]))]
+        else:
+            rows.sort(key=lambda r: (-r["last_seen"], name_of(r)))
+            items = [(name_of(r)[:19], lambda g, r=r: Detail(r)) for r in rows[:LIST_MAX]]
+        super().__init__("Networks", items or [("none yet", lambda g: Message("Networks", ["nothing stored:", "start a session"]))])
+
+
+def export(kind, gothi, folder=None, clock=time.time):
+    """Write the stored networks as "csv" (WiGLE) or "kml" next to the database; returns the message to show."""
+    rows = load_rows()
+    if rows is None:
+        return Message("Export", ["database busy,", "try again"])
+    placed = [r for r in rows if r["lat"] is not None]
+    if not placed:
+        return Message("Export", ["no network with a", "position yet"])
+    folder = folder or os.path.dirname(db_path())
+    name = "wardrive-%s.%s" % (time.strftime("%Y%m%d-%H%M", time.localtime(clock())), kind)
+    text = store.wigle_csv(rows) if kind == "csv" else store.kml(rows)
+    try:
+        with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError as e:
+        return Message("Export", ["cannot write:", str(e.strerror)[:21]])
+    gothi.deed("wardrive_export")
+    return Message("Saved", [name[:9], name[9:], "%d networks" % len(placed), "in MyDocs/gothi/", "wardrive/", "personal data!"])
+
+
+def create(module):
+    ctl = Control()
+    menu = Menu("Wardriving", [
+        ("Session", lambda g: Session(ctl)),
+        ("Statistics", lambda g: Statistics()),
+        ("New networks", lambda g: Growth(ctl)),
+        ("Networks", lambda g: Networks()),
+        ("Export", lambda g: Menu("Export", [("WiGLE CSV", lambda g: export("csv", g)), ("KML map", lambda g: export("kml", g))])),
+    ])
+    menu.deed_name = module.deed
+    return menu

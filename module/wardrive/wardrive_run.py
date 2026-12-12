@@ -22,7 +22,8 @@ import wardrive_store as wardrive  # noqa: E402
 from gothi import sysinfo, wifi  # noqa: E402
 
 MARK = b"wardrive_run"
-PERIOD = 7                    # seconds between the starts of two scans
+PERIOD = 7                    # seconds between the starts of two scans (the screen sets 5 to 10)
+PERIOD_RANGE = (5, 10)
 FIX_MAX_AGE = 5               # an older position is no position
 MAX_HOURS = 8
 MIN_BATTERY = 15              # percent: below this the session stops by itself (it would drain the phone)
@@ -53,6 +54,21 @@ def write_json(path, data):
     with open(tmp, "w") as f:
         json.dump(data, f)
     os.replace(tmp, path)
+
+
+def settings_file():
+    return os.path.join(state_dir(), "wardrive-settings.json")
+
+
+def period():
+    """Seconds between two scans, as set on the screen."""
+    value = read_json(settings_file()).get("period", PERIOD)
+    return min(PERIOD_RANGE[1], max(PERIOD_RANGE[0], value)) if isinstance(value, int) else PERIOD
+
+
+def set_period(value):
+    os.makedirs(state_dir(), exist_ok=True)
+    write_json(settings_file(), {"period": min(PERIOD_RANGE[1], max(PERIOD_RANGE[0], int(value)))})
 
 
 def read_fix(now, path=None, max_age=FIX_MAX_AGE):
@@ -136,7 +152,7 @@ def recorder(command):
                           timeout=20).returncode
 
 
-def run(ready, own_recorder, period=PERIOD):
+def run(ready, own_recorder, every=PERIOD):
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
@@ -148,7 +164,7 @@ def run(ready, own_recorder, period=PERIOD):
     write_json(status_file(), st)
     os.write(ready, b"1")
     try:
-        loop(store, st, scan, read_fix, lambda: bool(stop), save=lambda s: write_json(status_file(), s), period=period)
+        loop(store, st, scan, read_fix, lambda: bool(stop), save=lambda s: write_json(status_file(), s), period=every)
     finally:
         store.close()
         st.update(running=False, updated=time.time())
@@ -175,7 +191,7 @@ def start():
         for n in (0, 1, 2):
             os.dup2(null, n)
         try:
-            run(w, own, float(os.environ.get("GOTHI_WARDRIVE_PERIOD") or PERIOD))
+            run(w, own, float(os.environ.get("GOTHI_WARDRIVE_PERIOD") or period()))
         except BaseException:
             pass
         os._exit(0)

@@ -1,6 +1,6 @@
 # Wardriving module
 
-Status: **steps 1 and 2 done** (data and background session), the screens are not written. This page says what already exists and what is still to build, now that the parts are there.
+Status: **steps 1 to 3 done** (data, background session, screens). This page says what already exists and what is still to build, now that the parts are there.
 
 ## What we have
 
@@ -61,7 +61,7 @@ Writes are committed in batches of a few seconds, so a dead battery loses a few 
 
 - [x] 1. `wardrive_store.py`: store, the strongest-sample rule, statistics, WiGLE CSV and KML, with tests (tests/test_store.py).
 - [x] 2. The session process (scan + latest fix + store), start / stop / status, tests with fakes (wardrive_run.py; tried indoors on the phone: networks stored, no fix, so no positions).
-- [ ] 3. Screens: Session, Statistics, Networks, Export.
+- [x] 3. Screens: Session, Statistics, New networks, Networks, Export (module.py, tests/test_module.py).
 - [ ] 4. Deeds, README with screenshots made from made-up data.
 - [ ] 5. A real test outdoors (needs a GPS fix, #18), then tune the period and the filters.
 - [ ] 6. Later: Bluetooth devices in the same store (`bluedriving`), cell IDs from #21.
