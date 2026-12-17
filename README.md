@@ -10,7 +10,7 @@ In gothi: **Modules / Wardriving**.
 | screen | what it does |
 |---|---|
 | Session | OK starts and stops; live counters. While stopped, Up / Down set the time between scans (5 to 10 s), Right switches A-GPS; the keys are drawn next to what they change |
-| Settings | scan period, A-GPS, **Detail** (every scan is stored, see below), **Database** on the phone or on the memory card |
+| Settings | scan period, A-GPS, **Detail** (every scan is stored, see below), **Database** on the phone or on the memory card, **Key frames** |
 | Statistics | open and hidden networks, by security, by channel, the strongest signal |
 | New networks | how the number of new networks grew during the last session |
 | Networks | the stored networks, the last heard first, with a detail |
@@ -21,7 +21,7 @@ view. A cold start of the GPS takes many minutes. **A-GPS** (Right on the sessio
 learns the cell the phone is in; it needs a network connection when the session starts.
 
 **Keys on the screen.** A setting shows the key that changes it, drawn as a small key: arrows (`◄ ►`, `▲ ▼`) next to a value you pick with Left / Right (or
-Up / Down), `OK` next to an on/off value that OK switches. Up / Down choose the row, Back leaves.
+Up / Down), `OK` next to an on/off value that OK switches. Up / Down choose the row, Back leaves. The keys are drawn bare; Settings / **Key frames** puts a rectangle around each, like a key cap.
 
 **Detail.** Besides the summary (one row per access point, with the place where its signal was the strongest) every scan is stored: its time and position, and
 the signal of every network heard in it (tables `scans` and `sightings`; about 2 MB for a long walk). A scan made without a GPS fix is stored too, with its time,

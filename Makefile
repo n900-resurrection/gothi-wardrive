@@ -1,6 +1,6 @@
 # gothi-wardrive: a module for gothi (apps/n900-gothi) that records Wi-Fi networks with their GPS position. Targets and conventions: ../../mk/app.mk
 override APP := gothi-wardrive
-VERSION ?= 0.4.0
+VERSION ?= 0.4.1
 REV     ?= 1maemo1
 include ../../mk/app.mk
 

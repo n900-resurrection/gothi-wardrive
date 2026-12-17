@@ -166,55 +166,91 @@ def ink(c, x, y, w, h):
 
 
 class Glyphs(unittest.TestCase):
-    """The pictures of keys: what the user sees next to a setting."""
+    """The pictures of keys: what the user sees next to a setting. Bare by default, with a rectangle around each one as an option."""
 
-    def draw(self, key, ink_value=1):
+    def setUp(self):
+        self.addCleanup(setattr, keyglyph, "framed", False)
+        keyglyph.framed = False
+
+    def draw(self, key, ink_value=1, framed=False):
+        keyglyph.framed = framed
         c = Canvas()
         if ink_value == 0:
             c.clear(1)
         keyglyph.draw(c, 2, 2, key, ink_value)
         return c
 
-    PICTURES = {
-        keys.RIGHT: ["#######", "#.#...#", "#.##..#", "#.###.#", "#.##..#", "#.#...#", "#######"],
-        keys.LEFT: ["#######", "#...#.#", "#..##.#", "#.###.#", "#..##.#", "#...#.#", "#######"],
-        keys.UP: ["#######", "#..#..#", "#.###.#", "#..#..#", "#..#..#", "#..#..#", "#######"],
-        keys.DOWN: ["#######", "#..#..#", "#..#..#", "#..#..#", "#.###.#", "#..#..#", "#######"],
+    BARE = {
+        keys.RIGHT: ["#...", "##..", "###.", "####", "###.", "##..", "#..."],
+        keys.LEFT: ["...#", "..##", ".###", "####", ".###", "..##", "...#"],
+        keys.UP: [".......", ".......", "...#...", "..###..", ".#####.", "#######", "......."],
+        keys.DOWN: [".......", "#######", ".#####.", "..###..", "...#...", ".......", "......."],
+    }
+    FRAMED = {
+        keys.RIGHT: ["#########", "#..#....#", "#..##...#", "#..###..#", "#..##...#", "#..#....#", "#########"],
+        keys.LEFT: ["#########", "#....#..#", "#...##..#", "#..###..#", "#...##..#", "#....#..#", "#########"],
+        keys.UP: ["#########", "#.......#", "#...#...#", "#..###..#", "#.#####.#", "#.......#", "#########"],
+        keys.DOWN: ["#########", "#.......#", "#.#####.#", "#..###..#", "#...#...#", "#.......#", "#########"],
     }
 
-    def test_arrow_keys_are_framed_pictures_that_point_the_right_way(self):
-        for k, picture in self.PICTURES.items():
-            self.assertEqual(ink(self.draw(k), 2, 2, 7, 7), picture, k)
+    def test_bare_arrows_are_plain_triangles_that_point_the_right_way(self):
+        for k, picture in self.BARE.items():
+            self.assertEqual(ink(self.draw(k), 2, 2, keyglyph.width(k), 7), picture, k)
 
-    def test_left_and_right_are_mirror_images_and_so_are_up_and_down(self):
-        self.assertEqual([r[::-1] for r in self.PICTURES[keys.RIGHT]], self.PICTURES[keys.LEFT])
-        self.assertEqual(self.PICTURES[keys.UP][::-1], self.PICTURES[keys.DOWN])
+    def test_up_and_down_are_triangles_and_not_crosses(self):
+        """The rows of the picture grow (or shrink) by two ink pixels and none is a thin stem: a cross has one pixel in its lower rows."""
+        for framed, pictures in ((False, self.BARE), (True, self.FRAMED)):
+            for k in (keys.UP, keys.DOWN):
+                rows = ink(self.draw(k, framed=framed), 2, 2, keyglyph.width(k), 7)
+                self.assertEqual(rows, pictures[k])
+                body = [r[1:-1] for r in rows[1:-1]] if framed else rows
+                widths = [w for w in (r.count("#") for r in body) if w]
+                if k == keys.DOWN:
+                    widths.reverse()
+                self.assertEqual(widths, [1, 3, 5] if framed else [1, 3, 5, 7])
+
+    def test_framed_arrows_are_triangles_inside_a_rectangle(self):
+        for k, picture in self.FRAMED.items():
+            self.assertEqual(ink(self.draw(k, framed=True), 2, 2, 9, 7), picture, k)
+
+    def test_the_mirrors_are_mirrors(self):
+        for pictures in (self.BARE, self.FRAMED):
+            self.assertEqual([r[::-1] for r in pictures[keys.RIGHT]], pictures[keys.LEFT])
+            self.assertEqual(pictures[keys.UP][::-1], pictures[keys.DOWN])
 
     def test_every_glyph_has_the_size_it_says(self):
-        for k, w in ((keys.UP, 7), (keys.DOWN, 7), (keys.LEFT, 7), (keys.RIGHT, 7), (keys.OK, 13)):
-            self.assertEqual(keyglyph.width(k), w)
-            c = self.draw(k)
-            rows = ink(c, 0, 0, c.w, c.h)
-            used = [i for i, r in enumerate(rows) if "#" in r]
-            cols = [i for i in range(c.w) if any(r[i] == "#" for r in rows)]
-            self.assertEqual((used[0], used[-1] - used[0] + 1, cols[0], cols[-1] - cols[0] + 1), (2, keyglyph.HEIGHT, 2, w))
-            self.assertEqual(keyglyph.draw(Canvas(), 0, 0, k), w)
+        for framed, widths in ((False, {keys.UP: 7, keys.DOWN: 7, keys.LEFT: 4, keys.RIGHT: 4, keys.OK: 10}),
+                               (True, {keys.UP: 9, keys.DOWN: 9, keys.LEFT: 9, keys.RIGHT: 9, keys.OK: 13})):
+            for k, w in widths.items():
+                keyglyph.framed = framed
+                self.assertEqual(keyglyph.width(k), w, (framed, k))
+                c = self.draw(k, framed=framed)
+                self.assertEqual(keyglyph.draw(Canvas(), 0, 0, k), w)
+                rows = ink(c, 0, 0, c.w, c.h)
+                cols = [i for i in range(c.w) if any(r[i] == "#" for r in rows)]
+                self.assertLessEqual(cols[-1] - cols[0] + 1, w)
+                if framed:
+                    self.assertEqual((cols[0], cols[-1] - cols[0] + 1), (2, w))
 
-    def test_the_ok_key_shows_the_word(self):
-        c = self.draw(keys.OK)
-        self.assertEqual(ink(c, 2, 2, 13, 1), ["#" * 13])
-        self.assertGreater(sum(r.count("#") for r in ink(c, 3, 3, 11, 5)), 8)          # the letters inside the frame
+    def test_ok_is_the_word_bare_and_in_a_rectangle_when_framed(self):
+        bare = ink(self.draw(keys.OK), 2, 2, 10, 7)
+        self.assertEqual(bare[0], "." * 10)                      # no rectangle
+        self.assertGreater(sum(r.count("#") for r in bare), 10)
+        framed = ink(self.draw(keys.OK, framed=True), 2, 2, 13, 7)
+        self.assertEqual((framed[0], framed[-1]), ("#" * 13, "#" * 13))
 
     def test_on_an_inverted_row_the_glyph_is_white_on_black(self):
         c = self.draw(keys.RIGHT, 0)
-        self.assertEqual(ink(c, 2, 2, 7, 7), [r.replace("#", "x").replace(".", "#").replace("x", ".") for r in self.PICTURES[keys.RIGHT]])
+        self.assertEqual(ink(c, 2, 2, 4, 7), [r.replace("#", "x").replace(".", "#").replace("x", ".") for r in self.BARE[keys.RIGHT]])
         self.assertEqual(ink(c, 0, 0, 1, 1), ["#"])                  # the paper around it stays black
 
     def test_a_row_of_glyphs(self):
-        self.assertEqual(keyglyph.row_width([keys.LEFT, keys.RIGHT]), 15)
-        self.assertEqual(keyglyph.row_width([keys.OK]), 13)
+        self.assertEqual(keyglyph.row_width([keys.LEFT, keys.RIGHT]), 9)
+        self.assertEqual(keyglyph.row_width([keys.OK]), 10)
         self.assertEqual(keyglyph.row_width([]), 0)
-        self.assertEqual(keyglyph.draw_row(Canvas(), 0, 0, [keys.UP, keys.DOWN, keys.OK]), 7 + 1 + 7 + 1 + 13)
+        self.assertEqual(keyglyph.draw_row(Canvas(), 0, 0, [keys.UP, keys.DOWN, keys.OK]), 7 + 1 + 7 + 1 + 10)
+        keyglyph.framed = True
+        self.assertEqual(keyglyph.row_width([keys.LEFT, keys.RIGHT]), 19)
 
 
 class SettingsScreen(Base):
@@ -256,16 +292,15 @@ class SettingsScreen(Base):
 
     def test_rows_show_the_values_and_the_keys(self):
         sc = self.scene()
-        self.assertEqual([sc.value(n) for n in range(4)], ["7 s", "off", "on", "phone"])
-        self.assertEqual([sc.keys_of(n) for n in range(4)], [[keys.LEFT, keys.RIGHT], [keys.OK], [keys.OK], [keys.LEFT, keys.RIGHT]])
+        self.assertEqual([sc.value(n) for n in range(5)], ["7 s", "off", "on", "phone", "off"])
+        self.assertEqual([sc.keys_of(n) for n in range(5)], [[keys.LEFT, keys.RIGHT], [keys.OK], [keys.OK], [keys.LEFT, keys.RIGHT], [keys.OK]])
         c = self.draw(sc)
-        # every row has its keys: arrows around a value, OK after an on/off value
+        # every visible row has its keys drawn: OK after an on/off value, a triangle at each end of a value to pick; none has a rectangle
         for n in range(4):
             y = 12 + n * 12 + 1
-            if sc.ITEMS[n][1] == "toggle":
-                self.assertEqual(ink(c, c.w - 4 - 13, y, 13, 1), ["#" * 13] if n != sc.sel else ["." * 13])
-            else:
-                self.assertEqual(ink(c, c.w - 4 - 7, y, 7, 1), ["#######"] if n != sc.sel else ["......."])
+            rows = ink(c, c.w - 4 - 10, y, 10, 7) if sc.ITEMS[n][1] == "toggle" else ink(c, c.w - 4 - 4, y, 4, 7)
+            self.assertEqual(set("".join(rows)), {"#", "."})            # something is drawn there (white on black on the chosen row)
+            self.assertNotEqual(rows[0], "#" * len(rows[0]) if n != sc.sel else "")
 
     def test_the_period_follows_left_and_right_and_stays_in_range(self):
         sc = self.scene()
@@ -286,9 +321,35 @@ class SettingsScreen(Base):
     def test_up_and_down_choose_the_row_and_wrap(self):
         sc = self.scene()
         sc.key(keys.UP, self.g)
-        self.assertEqual(sc.sel, 3)
+        self.assertEqual((sc.sel, sc.top), (4, 1))                     # the fifth row scrolls the list up by one
         sc.key(keys.DOWN, self.g)
-        self.assertEqual(sc.sel, 0)
+        self.assertEqual((sc.sel, sc.top), (0, 0))
+
+    def test_the_rows_that_do_not_fit_scroll_and_show_a_bar(self):
+        sc = self.scene()
+        for _ in range(4):
+            sc.key(keys.DOWN, self.g)
+        c = self.draw(sc)
+        self.assertEqual(sc.top, 1)
+        self.assertTrue(all(r == "#" for r in ink(c, c.w - 1, 11, 1, 52)))         # the bar of the scroll
+        sc.on_tap(60, 12 + 3 * 12 + 3, self.g)                          # the last visible row is the fifth one
+        self.assertTrue(wr.key_frames())
+
+    def test_key_frames_are_off_by_default_and_a_choice(self):
+        sc = self.scene()
+        self.assertFalse(wr.key_frames())
+        self.draw(sc)
+        self.assertFalse(keyglyph.framed)
+        sc.sel = 4
+        sc.key(keys.OK, self.g)
+        self.assertTrue(wr.key_frames())
+        c = self.draw(sc)
+        self.assertTrue(keyglyph.framed)
+        self.assertEqual(sc.value(4), "on")
+        self.assertEqual(ink(c, c.w - 4 - 13, 12 + 3 * 12 + 1, 13, 1), ["." * 13])      # the top of the rectangle round OK (white: the row is chosen)
+        sc.key(keys.OK, self.g)
+        self.assertFalse(wr.key_frames())
+        self.addCleanup(setattr, keyglyph, "framed", False)
 
     def test_ok_switches_the_detail_and_the_arrows_do_not(self):
         sc = self.scene()

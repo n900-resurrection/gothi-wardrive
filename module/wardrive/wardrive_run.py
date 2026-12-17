@@ -85,6 +85,11 @@ def detailed():
     return read_json(settings_file()).get("detailed") is not False
 
 
+def key_frames():
+    """Whether the pictures of keys on the screens get a rectangle around them: off by default."""
+    return read_json(settings_file()).get("key_frames") is True
+
+
 def storage():
     """Where the database is: "internal" (default) or "card"."""
     return wardrive.CARD_NAME if read_json(settings_file()).get("storage") == wardrive.CARD_NAME else wardrive.INTERNAL

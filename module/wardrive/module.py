@@ -204,7 +204,8 @@ class Session(Scene):
             return
         label = "stop" if ctl.running else "start"          # what OK does, shown as the key itself
         c.text(c.w - 3 - c.text_width(label), 2, label)
-        keyglyph.draw(c, c.w - 3 - c.text_width(label) - 2 - keyglyph.OK_WIDTH, 1, keys.OK)
+        keyglyph.framed = run.key_frames()
+        keyglyph.draw(c, c.w - 3 - c.text_width(label) - 2 - keyglyph.width(keys.OK), 1, keys.OK)
         c.text(3, 13, "REC" if ctl.running else "STOP", scale=2)
         if ctl.running:
             el = fmt_dur(ctl.clock() - ctl.st.get("started", ctl.clock()))
@@ -225,12 +226,13 @@ class Settings(Scene):
     title = "Settings"
     ROW = 12
     # (label, kind): "range" and "choice" are changed with Left / Right, "toggle" with OK
-    ITEMS = [("Scan every", "range"), ("A-GPS", "toggle"), ("Detail", "toggle"), ("Database", "choice")]
-    VALUE_WIDTH = 26
+    ITEMS = [("Scan every", "range"), ("A-GPS", "toggle"), ("Detail", "toggle"), ("Database", "choice"), ("Key frames", "toggle")]
+    VALUE_WIDTH = 28
 
     def __init__(self, ctl, spawn=_thread, move=store.move_db):
         self.ctl, self.spawn, self.move = ctl, spawn, move
         self.sel = 0
+        self.top = 0                     # the first row shown (the rows do not all fit)
         self.asking = None               # "agps" or "move": a question is on the screen, OK says yes, Back no
         self.busy = False
         self.result = None               # the Message a finished move leaves for the next tick
@@ -244,6 +246,8 @@ class Settings(Scene):
             return "on" if run.assisted() else "off"
         if n == 2:
             return "on" if run.detailed() else "off"
+        if n == 4:
+            return "on" if run.key_frames() else "off"
         if run.storage() == store.CARD_NAME:
             return "card" if store.card_present() or os.environ.get("GOTHI_WARDRIVE_DB") else "no card"
         return "phone"
@@ -272,16 +276,23 @@ class Settings(Scene):
             return
         if k == keys.UP:
             self.sel = (self.sel - 1) % len(self.ITEMS)
+            self._scroll(gothi.h)
         elif k == keys.DOWN:
             self.sel = (self.sel + 1) % len(self.ITEMS)
+            self._scroll(gothi.h)
         elif k == keys.BACK:
             gothi.pop()
         elif k == keys.OK or (k in (keys.LEFT, keys.RIGHT) and self.ITEMS[self.sel][1] != "toggle"):
             self.change(k, gothi)
 
+    def _scroll(self, h):
+        """Keep the chosen row on the screen."""
+        rows = max(1, (h - 12) // self.ROW)
+        self.top = min(max(self.top, self.sel - rows + 1), self.sel)
+
     def on_tap(self, x, y, gothi):
-        n = (y - 12) // self.ROW
-        if 0 <= n < len(self.ITEMS):
+        n = (y - 12) // self.ROW + self.top
+        if y >= 12 and 0 <= n < len(self.ITEMS):
             self.sel = n
             self.key(keys.OK, gothi)
 
@@ -302,6 +313,8 @@ class Settings(Scene):
                 self.asking = "agps"
         elif n == 2:
             run.set_setting("detailed", not run.detailed())
+        elif n == 4:
+            run.set_setting("key_frames", not run.key_frames())
         else:
             self._choose_storage(store.INTERNAL if k == keys.LEFT else store.CARD_NAME if k == keys.RIGHT else
                                  (store.INTERNAL if run.storage() == store.CARD_NAME else store.CARD_NAME), gothi)
@@ -361,8 +374,12 @@ class Settings(Scene):
             for i, ln in enumerate(self.lines()):
                 c.text(4, 16 + i * 10, ln)
             return
-        for n, (label, kind) in enumerate(self.ITEMS):
-            y = 12 + n * self.ROW
+        keyglyph.framed = run.key_frames()
+        rows = max(1, (c.h - 12) // self.ROW)
+        self._scroll(c.h)
+        for n in range(self.top, min(len(self.ITEMS), self.top + rows)):
+            label, kind = self.ITEMS[n]
+            y = 12 + (n - self.top) * self.ROW
             ink = 0 if n == self.sel else 1
             if n == self.sel:
                 c.box(0, y - 1, c.w, self.ROW - 1)
@@ -370,14 +387,19 @@ class Settings(Scene):
             glyphs, value = self.keys_of(n), self.value(n)
             right = c.w - 4
             if kind == "toggle":
-                keyglyph.draw(c, right - keyglyph.OK_WIDTH, y + 1, keys.OK, ink)
-                right -= keyglyph.OK_WIDTH + 3
+                keyglyph.draw(c, right - keyglyph.width(keys.OK), y + 1, keys.OK, ink)
+                right -= keyglyph.width(keys.OK) + 3
                 c.text(right - c.text_width(value), y + 2, value, v=ink)
             else:
                 left_x = right - keyglyph.row_width(glyphs) - self.VALUE_WIDTH - 4
                 keyglyph.draw(c, left_x, y + 1, keys.LEFT, ink)
-                keyglyph.draw(c, right - keyglyph.ARROW_WIDTH, y + 1, keys.RIGHT, ink)
-                c.text(left_x + keyglyph.ARROW_WIDTH + 2 + (self.VALUE_WIDTH - c.text_width(value)) // 2, y + 2, value, v=ink)
+                keyglyph.draw(c, right - keyglyph.width(keys.RIGHT), y + 1, keys.RIGHT, ink)
+                c.text(left_x + keyglyph.width(keys.LEFT) + 2 + (self.VALUE_WIDTH - c.text_width(value)) // 2, y + 2, value, v=ink)
+        if len(self.ITEMS) > rows:                                   # a scroll bar, as in the menus
+            bar = c.h - 12
+            h = max(4, bar * rows // len(self.ITEMS))
+            c.vline(c.w - 1, 11, bar)
+            c.box(c.w - 2, 11 + (bar - h) * self.top // (len(self.ITEMS) - rows), 2, h)
 
 
 class Statistics(ScrollView):
