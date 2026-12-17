@@ -30,10 +30,43 @@ python3 /opt/gothi/modules/wardrive/wardrive_run.py status
 python3 /opt/gothi/modules/wardrive/wardrive_run.py stop
 ```
 
+## Tools on the PC
+
+Copy `wardrive.db` (and, if you like, the GPS tracks of `gothi-gps`, `~/MyDocs/gothi/tracks/*.jsonl`) from the phone. The tools in `tools/` use only the
+standard library, open the database **read-only** and never touch the phone.
+
+**`wardrive_query.py`** asks questions of the database:
+
+```bash
+python3 tools/wardrive_query.py wardrive.db stats                       # counts by security, channel, day; positions, signal, accuracy
+python3 tools/wardrive_query.py wardrive.db find --ssid '^cafe' --security OPEN --since 2026-12-16
+python3 tools/wardrive_query.py wardrive.db find --near 50.0,15.0,300 --format csv > near.csv
+python3 tools/wardrive_query.py wardrive.db weak                        # open, WEP and WPA-only networks
+python3 tools/wardrive_query.py wardrive.db dups --min-aps 3            # one name on several access points, and how far apart they are
+python3 tools/wardrive_query.py wardrive.db sql "SELECT channel, COUNT(*) FROM networks GROUP BY 1"
+```
+
+The filters are the same in every command: `--ssid REGEX`, `--bssid PREFIX`, `--security`, `--channel`, `--hidden` / `--named`, `--min-signal`, `--min-seen`,
+`--since` / `--until` (local time), `--positioned` / `--unpositioned`, `--max-accuracy`, `--near LAT,LON,METRES`, `--bbox S,W,N,E`; they are ANDed.
+`--format table|csv|json`. The table of `networks` is described in [docs/wardriving.md](docs/wardriving.md).
+
+**`wardrive_map.py`** draws the database on a map, with the same filters:
+
+```bash
+python3 tools/wardrive_map.py wardrive.db -o map.html --serve --track tracks/*.jsonl --min-signal -85 --max-accuracy 60
+```
+
+`--serve` publishes the page on `http://127.0.0.1:8000/` only (until Ctrl+C) and opens the browser: OpenStreetMap does not serve tiles to a page opened from a
+file. Each network is a dot coloured by its security and sized by its signal; a click shows the name, BSSID, channel, signal, how many times it was seen and,
+as a circle, how accurate the position is. The panel on the right switches the security types and the track on and off. Networks without a position are
+not drawn. The page loads Leaflet and the tiles from the internet; the HTML holds positions and names, so keep it private.
+
+Tests of the tools (pytest, a made-up database): `python3 -m pytest tests/tools_test.py` (add `--cov=tools` for the coverage).
+
 The data stays in `~/MyDocs/gothi/wardrive/wardrive.db`. A list of network names with places is **personal data**: do not publish it without thinking about
 whose names are in it. The design is in [docs/wardriving.md](docs/wardriving.md).
 
-Needs `gothi` (the Wi-Fi scan and its sudo rule) and `gothi-gps` (the position). Tests: `python3 -m unittest discover -s tests` with `n900-gothi` next to this
+Needs `gothi` (the Wi-Fi scan and its sudo rule) and `gothi-gps` (the position). Tests of the module: `python3 -m unittest discover -s tests` with `n900-gothi` next to this
 repository, or `GOTHI_LIB` pointing at it.
 
 MIT, see [LICENSE](LICENSE).
