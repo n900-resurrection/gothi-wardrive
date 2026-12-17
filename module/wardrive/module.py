@@ -13,6 +13,7 @@ from gothi.apps import Message
 from gothi.sensors import trace
 from gothi.ui import Menu, Scene, ScrollView
 
+import keyglyph
 import wardrive_run as run
 import wardrive_store as store
 
@@ -35,7 +36,8 @@ def run_session(command):
 
 
 def db_path():
-    return os.environ.get("GOTHI_WARDRIVE_DB") or store.default_path()
+    """The database the session writes: on the phone or on the memory card, by the setting (GOTHI_WARDRIVE_DB replaces it in tests)."""
+    return run.db_path()
 
 
 def load_rows(path=None):
@@ -51,6 +53,20 @@ def load_rows(path=None):
             s.close()
     except sqlite3.Error:
         return None
+
+
+def detail_counts(path=None):
+    """(scans, sightings) stored in the detail tables, None when there are none or the database cannot be read."""
+    path = path or db_path()
+    try:
+        s = store.Store(path)
+        try:
+            counts = s.counts()
+        finally:
+            s.close()
+    except sqlite3.Error:
+        return None
+    return counts if counts[0] else None
 
 
 def fmt_dur(seconds):
@@ -163,9 +179,9 @@ class Session(Scene):
             if not st.get("fix") and st.get("scans") and not st.get("error"):
                 r.append("saved without place")
         else:
-            r = ["scan every %d s" % run.period(), "may disturb Wi-Fi", "A-GPS %s (right)" % ("on" if run.assisted() else "off"), "OK = start"]
+            r = ["scan every %d s" % run.period(), "may disturb Wi-Fi", "A-GPS %s" % ("on" if run.assisted() else "off")]
             if ctl.failed:
-                r[1] = "it did not start"
+                r[1] = "no memory card" if not run.db_ready() else "it did not start"
             elif st.get("scans"):
                 r[1] = "last: %d new" % st.get("new", 0)
                 if st.get("fixes") == 0:
@@ -186,15 +202,182 @@ class Session(Scene):
             for i, ln in enumerate(self.lines()):
                 c.text(4, 16 + i * 10, ln)
             return
+        label = "stop" if ctl.running else "start"          # what OK does, shown as the key itself
+        c.text(c.w - 3 - c.text_width(label), 2, label)
+        keyglyph.draw(c, c.w - 3 - c.text_width(label) - 2 - keyglyph.OK_WIDTH, 1, keys.OK)
         c.text(3, 13, "REC" if ctl.running else "STOP", scale=2)
         if ctl.running:
             el = fmt_dur(ctl.clock() - ctl.st.get("started", ctl.clock()))
             c.text(c.w - 3 - c.text_width(el), 16, el)
+        hints = {} if ctl.running or ctl.failed else {0: [keys.UP, keys.DOWN], 2: [keys.RIGHT]}   # the lines a key changes
         for i, ln in enumerate(self.lines()):
             y = 28 + i * 9
             if y + 6 > c.h:
                 break
             c.text(4, y, ln)
+            if i in hints:
+                keyglyph.draw_row(c, c.w - 3 - keyglyph.row_width(hints[i]), y - 1, hints[i])
+
+
+class Settings(Scene):
+    """What can be changed, one row each, with the key that changes it drawn next to it: OK switches an on/off row, Left and Right pick a value.
+    Up and Down choose the row, Back leaves. The database moves between the phone and the memory card here (not while a session runs)."""
+    title = "Settings"
+    ROW = 12
+    # (label, kind): "range" and "choice" are changed with Left / Right, "toggle" with OK
+    ITEMS = [("Scan every", "range"), ("A-GPS", "toggle"), ("Detail", "toggle"), ("Database", "choice")]
+    VALUE_WIDTH = 26
+
+    def __init__(self, ctl, spawn=_thread, move=store.move_db):
+        self.ctl, self.spawn, self.move = ctl, spawn, move
+        self.sel = 0
+        self.asking = None               # "agps" or "move": a question is on the screen, OK says yes, Back no
+        self.busy = False
+        self.result = None               # the Message a finished move leaves for the next tick
+        self.target = None
+
+    # what each row shows
+    def value(self, n):
+        if n == 0:
+            return "%d s" % run.period()
+        if n == 1:
+            return "on" if run.assisted() else "off"
+        if n == 2:
+            return "on" if run.detailed() else "off"
+        if run.storage() == store.CARD_NAME:
+            return "card" if store.card_present() or os.environ.get("GOTHI_WARDRIVE_DB") else "no card"
+        return "phone"
+
+    def keys_of(self, n):
+        return [keys.OK] if self.ITEMS[n][1] == "toggle" else [keys.LEFT, keys.RIGHT]
+
+    def tick(self, now, gothi):
+        self.ctl.refresh()
+        if self.result is not None:
+            result, self.result = self.result, None
+            gothi.push(result)
+
+    def key(self, k, gothi):
+        if self.busy:
+            return
+        if self.asking:
+            if k == keys.OK:
+                what, self.asking = self.asking, None
+                if what == "agps":
+                    run.set_setting("assisted", True)
+                else:
+                    self._start_move()
+            elif k in (keys.BACK, keys.LEFT):
+                self.asking = None
+            return
+        if k == keys.UP:
+            self.sel = (self.sel - 1) % len(self.ITEMS)
+        elif k == keys.DOWN:
+            self.sel = (self.sel + 1) % len(self.ITEMS)
+        elif k == keys.BACK:
+            gothi.pop()
+        elif k == keys.OK or (k in (keys.LEFT, keys.RIGHT) and self.ITEMS[self.sel][1] != "toggle"):
+            self.change(k, gothi)
+
+    def on_tap(self, x, y, gothi):
+        n = (y - 12) // self.ROW
+        if 0 <= n < len(self.ITEMS):
+            self.sel = n
+            self.key(keys.OK, gothi)
+
+    def change(self, k, gothi):
+        n = self.sel
+        if n == 0:
+            if self.ctl.running:
+                return
+            step = -1 if k == keys.LEFT else 1                    # OK on a range goes up and wraps round
+            if k == keys.OK:
+                run.set_period(run.period() + 1 if run.period() < run.PERIOD_RANGE[1] else run.PERIOD_RANGE[0])
+            else:
+                run.set_period(run.period() + step)
+        elif n == 1:
+            if run.assisted():
+                run.set_setting("assisted", False)
+            else:
+                self.asking = "agps"
+        elif n == 2:
+            run.set_setting("detailed", not run.detailed())
+        else:
+            self._choose_storage(store.INTERNAL if k == keys.LEFT else store.CARD_NAME if k == keys.RIGHT else
+                                 (store.INTERNAL if run.storage() == store.CARD_NAME else store.CARD_NAME), gothi)
+
+    def _choose_storage(self, where, gothi):
+        if where == run.storage():
+            return
+        if self.ctl.running:
+            gothi.push(Message("Database", ["stop the session", "first"]))
+            return
+        dst = store.path_for(where)
+        if where == store.CARD_NAME and not store.card_present():
+            gothi.push(Message("Database", ["no memory card"]))
+            return
+        src = store.path_for(run.storage())
+        if not os.path.exists(src):                              # nothing to move yet
+            run.set_setting("storage", where)
+        elif os.path.exists(dst):                                # never overwrite: the one there is used, the other stays
+            run.set_setting("storage", where)
+            gothi.push(Message("Database", ["there is one already", "- it is used now,", "the other stays"]))
+        else:
+            self.target = where
+            self.asking = "move"
+
+    def _start_move(self):
+        self.busy = True
+        self.spawn(self._move)
+
+    def _move(self):
+        where, src = self.target, store.path_for(run.storage())
+        try:
+            self.move(src, store.path_for(where))
+            run.set_setting("storage", where)
+            self.result = Message("Database", ["moved to", "the memory card" if where == store.CARD_NAME else "the phone"])
+        except (OSError, sqlite3.Error) as e:
+            self.result = Message("Database", ["not moved:", str(getattr(e, "strerror", None) or e)[:21], "nothing was lost"])
+        finally:
+            self.busy = False
+
+    def lines(self):
+        """The question on the screen, if any."""
+        if self.asking == "agps":
+            return ["A-GPS asks Google", "(learns your cell).", "OK = on, Back = no"]
+        if self.asking == "move":
+            dst = "the card" if self.target == store.CARD_NAME else "the phone"
+            return ["Move the database", "to " + dst + "?", "OK = move, Back = no"]
+        return []
+
+    def draw(self, c, gothi):
+        c.text(2, 2, self.title)
+        c.hline(0, 9, c.w)
+        if self.busy:
+            c.text(3, 14, "...", scale=2)
+            c.text(4, 36, "moving")
+            return
+        if self.asking:
+            for i, ln in enumerate(self.lines()):
+                c.text(4, 16 + i * 10, ln)
+            return
+        for n, (label, kind) in enumerate(self.ITEMS):
+            y = 12 + n * self.ROW
+            ink = 0 if n == self.sel else 1
+            if n == self.sel:
+                c.box(0, y - 1, c.w, self.ROW - 1)
+            c.text(4, y + 2, label, v=ink)
+            glyphs, value = self.keys_of(n), self.value(n)
+            right = c.w - 4
+            if kind == "toggle":
+                keyglyph.draw(c, right - keyglyph.OK_WIDTH, y + 1, keys.OK, ink)
+                right -= keyglyph.OK_WIDTH + 3
+                c.text(right - c.text_width(value), y + 2, value, v=ink)
+            else:
+                left_x = right - keyglyph.row_width(glyphs) - self.VALUE_WIDTH - 4
+                keyglyph.draw(c, left_x, y + 1, keys.LEFT, ink)
+                keyglyph.draw(c, right - keyglyph.ARROW_WIDTH, y + 1, keys.RIGHT, ink)
+                c.text(left_x + keyglyph.ARROW_WIDTH + 2 + (self.VALUE_WIDTH - c.text_width(value)) // 2, y + 2, value, v=ink)
 
 
 class Statistics(ScrollView):
@@ -214,6 +397,9 @@ class Statistics(ScrollView):
              "open %d (%d%%)" % (s["open"], round(100.0 * s["open"] / s["count"])), ("bar", s["open"] / s["count"])]
         if s["strongest"] is not None:
             r.append("strongest %d dBm" % s["strongest"])
+        scans = detail_counts()
+        if scans:
+            r.append("scans %d, seen %d" % scans)
         r.append("by security:")
         r += [" %s %d" % (k, v) for k, v in sorted(s["security"].items(), key=lambda kv: (-kv[1], kv[0]))]
         r.append("by channel:")
@@ -343,6 +529,7 @@ def create(module):
     ctl = Control()
     menu = Menu("Wardriving", [
         ("Session", lambda g: Session(ctl)),
+        ("Settings", lambda g: Settings(ctl)),
         ("Statistics", lambda g: Statistics()),
         ("New networks", lambda g: Growth(ctl)),
         ("Networks", lambda g: Networks()),

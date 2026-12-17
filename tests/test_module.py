@@ -13,8 +13,10 @@ PATH = os.path.join(HERE, "..", "module", "wardrive")
 sys.path.insert(0, PATH)
 GOTHI = os.environ.get("GOTHI_LIB") or os.path.join(HERE, "..", "..", "n900-gothi")
 sys.path.append(GOTHI)
+import keyglyph  # noqa: E402
 import wardrive_run as wr  # noqa: E402
 import wardrive_store as wardrive  # noqa: E402
+store = wardrive
 from gothi import keys  # noqa: E402
 from gothi.canvas import Canvas  # noqa: E402
 
@@ -88,7 +90,6 @@ class Session(Base):
     def test_start_and_stop_and_the_deeds(self):
         ctl = self.ctl()
         s = wm.Session(ctl)
-        self.assertIn("OK = start", s.lines())
         self.draw(s)
         s.key(keys.OK, self.g)
         self.now += 2
@@ -114,7 +115,7 @@ class Session(Base):
 
     def test_a_gps_is_asked_for_first_and_is_off_by_default(self):
         s = wm.Session(self.ctl())
-        self.assertIn("A-GPS off (right)", s.lines())
+        self.assertIn("A-GPS off", s.lines())
         s.key(keys.RIGHT, self.g)
         self.assertIn("(learns your cell).", s.lines())
         self.draw(s)
@@ -159,6 +160,290 @@ class Session(Base):
         self.assertEqual(wr.period(), 5)
 
 
+def ink(c, x, y, w, h):
+    """The pixels of a part of the canvas as rows of '#' and '.', to compare a drawn picture with the one meant."""
+    return ["".join("#" if c.px[(y + j) * c.w + x + i] else "." for i in range(w)) for j in range(h)]
+
+
+class Glyphs(unittest.TestCase):
+    """The pictures of keys: what the user sees next to a setting."""
+
+    def draw(self, key, ink_value=1):
+        c = Canvas()
+        if ink_value == 0:
+            c.clear(1)
+        keyglyph.draw(c, 2, 2, key, ink_value)
+        return c
+
+    PICTURES = {
+        keys.RIGHT: ["#######", "#.#...#", "#.##..#", "#.###.#", "#.##..#", "#.#...#", "#######"],
+        keys.LEFT: ["#######", "#...#.#", "#..##.#", "#.###.#", "#..##.#", "#...#.#", "#######"],
+        keys.UP: ["#######", "#..#..#", "#.###.#", "#..#..#", "#..#..#", "#..#..#", "#######"],
+        keys.DOWN: ["#######", "#..#..#", "#..#..#", "#..#..#", "#.###.#", "#..#..#", "#######"],
+    }
+
+    def test_arrow_keys_are_framed_pictures_that_point_the_right_way(self):
+        for k, picture in self.PICTURES.items():
+            self.assertEqual(ink(self.draw(k), 2, 2, 7, 7), picture, k)
+
+    def test_left_and_right_are_mirror_images_and_so_are_up_and_down(self):
+        self.assertEqual([r[::-1] for r in self.PICTURES[keys.RIGHT]], self.PICTURES[keys.LEFT])
+        self.assertEqual(self.PICTURES[keys.UP][::-1], self.PICTURES[keys.DOWN])
+
+    def test_every_glyph_has_the_size_it_says(self):
+        for k, w in ((keys.UP, 7), (keys.DOWN, 7), (keys.LEFT, 7), (keys.RIGHT, 7), (keys.OK, 13)):
+            self.assertEqual(keyglyph.width(k), w)
+            c = self.draw(k)
+            rows = ink(c, 0, 0, c.w, c.h)
+            used = [i for i, r in enumerate(rows) if "#" in r]
+            cols = [i for i in range(c.w) if any(r[i] == "#" for r in rows)]
+            self.assertEqual((used[0], used[-1] - used[0] + 1, cols[0], cols[-1] - cols[0] + 1), (2, keyglyph.HEIGHT, 2, w))
+            self.assertEqual(keyglyph.draw(Canvas(), 0, 0, k), w)
+
+    def test_the_ok_key_shows_the_word(self):
+        c = self.draw(keys.OK)
+        self.assertEqual(ink(c, 2, 2, 13, 1), ["#" * 13])
+        self.assertGreater(sum(r.count("#") for r in ink(c, 3, 3, 11, 5)), 8)          # the letters inside the frame
+
+    def test_on_an_inverted_row_the_glyph_is_white_on_black(self):
+        c = self.draw(keys.RIGHT, 0)
+        self.assertEqual(ink(c, 2, 2, 7, 7), [r.replace("#", "x").replace(".", "#").replace("x", ".") for r in self.PICTURES[keys.RIGHT]])
+        self.assertEqual(ink(c, 0, 0, 1, 1), ["#"])                  # the paper around it stays black
+
+    def test_a_row_of_glyphs(self):
+        self.assertEqual(keyglyph.row_width([keys.LEFT, keys.RIGHT]), 15)
+        self.assertEqual(keyglyph.row_width([keys.OK]), 13)
+        self.assertEqual(keyglyph.row_width([]), 0)
+        self.assertEqual(keyglyph.draw_row(Canvas(), 0, 0, [keys.UP, keys.DOWN, keys.OK]), 7 + 1 + 7 + 1 + 13)
+
+
+class SettingsScreen(Base):
+    """The Settings scene: rows with their keys drawn, a database that moves to the card."""
+
+    def setUp(self):
+        super().setUp()
+        self.card = os.path.join(self.d, "card")
+        os.mkdir(self.card)
+        old = store.CARD
+        store.CARD = self.card
+        self.addCleanup(setattr, store, "CARD", old)
+        self.mounted = True
+        real = store.card_present
+        store.card_present = lambda: self.mounted
+        self.addCleanup(setattr, store, "card_present", real)
+        os.environ.pop("GOTHI_WARDRIVE_DB")
+        self.home = os.path.join(self.d, "home")
+        os.mkdir(self.home)
+        real = store.default_path
+        store.default_path = lambda: os.path.join(self.home, "w.db")
+        self.addCleanup(setattr, store, "default_path", real)
+        self.moves = []
+
+    def scene(self, move=None):
+        return wm.Settings(self.ctl(), spawn=lambda f: f(), move=move or self.fake_move)
+
+    def fake_move(self, src, dst):
+        self.moves.append((src, dst))
+        store.move_db(src, dst)
+
+    def make_db(self):
+        s = store.Store(store.path_for("internal"))
+        s.add([net(1)], FIX, self.now)
+        s.close()
+
+    def tick(self, sc):
+        sc.tick(self.now, self.g)
+
+    def test_rows_show_the_values_and_the_keys(self):
+        sc = self.scene()
+        self.assertEqual([sc.value(n) for n in range(4)], ["7 s", "off", "on", "phone"])
+        self.assertEqual([sc.keys_of(n) for n in range(4)], [[keys.LEFT, keys.RIGHT], [keys.OK], [keys.OK], [keys.LEFT, keys.RIGHT]])
+        c = self.draw(sc)
+        # every row has its keys: arrows around a value, OK after an on/off value
+        for n in range(4):
+            y = 12 + n * 12 + 1
+            if sc.ITEMS[n][1] == "toggle":
+                self.assertEqual(ink(c, c.w - 4 - 13, y, 13, 1), ["#" * 13] if n != sc.sel else ["." * 13])
+            else:
+                self.assertEqual(ink(c, c.w - 4 - 7, y, 7, 1), ["#######"] if n != sc.sel else ["......."])
+
+    def test_the_period_follows_left_and_right_and_stays_in_range(self):
+        sc = self.scene()
+        for _ in range(9):
+            sc.key(keys.RIGHT, self.g)
+        self.assertEqual(wr.period(), 10)
+        sc.key(keys.OK, self.g)
+        self.assertEqual(wr.period(), 5)                              # OK goes up and wraps round
+        for _ in range(9):
+            sc.key(keys.LEFT, self.g)
+        self.assertEqual(wr.period(), 5)
+        self.assertEqual(sc.value(0), "5 s")
+        self.running = True
+        sc.ctl.refresh(force=True)
+        sc.key(keys.RIGHT, self.g)
+        self.assertEqual(wr.period(), 5)                              # not while a session runs
+
+    def test_up_and_down_choose_the_row_and_wrap(self):
+        sc = self.scene()
+        sc.key(keys.UP, self.g)
+        self.assertEqual(sc.sel, 3)
+        sc.key(keys.DOWN, self.g)
+        self.assertEqual(sc.sel, 0)
+
+    def test_ok_switches_the_detail_and_the_arrows_do_not(self):
+        sc = self.scene()
+        sc.key(keys.DOWN, self.g)
+        sc.key(keys.DOWN, self.g)
+        self.assertEqual(sc.value(2), "on")
+        sc.key(keys.RIGHT, self.g)
+        sc.key(keys.LEFT, self.g)
+        self.assertTrue(wr.detailed())                                # an on/off row answers OK only
+        sc.key(keys.OK, self.g)
+        self.assertFalse(wr.detailed())
+        self.assertEqual(sc.value(2), "off")
+        sc.key(keys.OK, self.g)
+        self.assertTrue(wr.detailed())
+
+    def test_a_gps_asks_before_it_goes_on(self):
+        sc = self.scene()
+        sc.key(keys.DOWN, self.g)
+        sc.key(keys.OK, self.g)
+        self.assertEqual(sc.lines()[0], "A-GPS asks Google")
+        self.draw(sc)
+        sc.key(keys.BACK, self.g)
+        self.assertFalse(wr.assisted())
+        self.assertEqual(self.g.stack, [])                            # Back answered the question, it did not leave
+        sc.key(keys.OK, self.g)
+        sc.key(keys.OK, self.g)
+        self.assertTrue(wr.assisted())
+        sc.key(keys.OK, self.g)                                       # off again needs no question
+        self.assertFalse(wr.assisted())
+
+    def test_back_leaves(self):
+        sc = self.scene()
+        self.g.stack.append(sc)
+        sc.key(keys.BACK, self.g)
+        self.assertEqual(self.g.stack, [])
+
+    def test_a_tap_acts_on_the_row_under_the_finger(self):
+        sc = self.scene()
+        sc.on_tap(60, 12 + 2 * 12 + 3, self.g)
+        self.assertFalse(wr.detailed())
+        sc.on_tap(60, 3, self.g)                                      # the title is not a row
+        self.assertFalse(wr.detailed())
+
+    def test_the_database_moves_to_the_card_and_back_after_a_question(self):
+        self.make_db()
+        sc = self.scene()
+        sc.sel = 3
+        sc.key(keys.RIGHT, self.g)
+        self.assertEqual(sc.lines(), ["Move the database", "to the card?", "OK = move, Back = no"])
+        self.assertEqual(wr.storage(), "internal")                    # nothing happens before the answer
+        self.draw(sc)
+        sc.key(keys.OK, self.g)
+        self.tick(sc)
+        self.assertEqual(wr.storage(), "card")
+        self.assertEqual(self.moves, [(store.path_for("internal"), store.path_for("card"))])
+        self.assertTrue(os.path.exists(store.path_for("card")))
+        self.assertFalse(os.path.exists(store.path_for("internal")))
+        self.assertEqual(self.g.stack[-1].title, "Database")
+        self.assertEqual(sc.value(3), "card")
+        sc.key(keys.LEFT, self.g)
+        sc.key(keys.OK, self.g)
+        self.tick(sc)
+        self.assertEqual((wr.storage(), sc.value(3)), ("internal", "phone"))
+        s = store.Store(store.path_for("internal"))
+        self.assertEqual(len(s.rows()), 1)
+        s.close()
+
+    def test_no_to_the_question_changes_nothing(self):
+        self.make_db()
+        sc = self.scene()
+        sc.sel = 3
+        sc.key(keys.RIGHT, self.g)
+        sc.key(keys.BACK, self.g)
+        self.assertEqual((wr.storage(), self.moves), ("internal", []))
+        self.assertTrue(os.path.exists(store.path_for("internal")))
+
+    def test_without_a_card_there_is_no_move(self):
+        self.make_db()
+        self.mounted = False
+        sc = self.scene()
+        sc.sel = 3
+        sc.key(keys.RIGHT, self.g)
+        self.assertEqual(self.g.stack[-1].lines[0], "no memory card")
+        self.assertEqual((wr.storage(), sc.asking), ("internal", None))
+
+    def test_no_move_while_a_session_runs(self):
+        self.make_db()
+        self.running = True
+        sc = self.scene()
+        sc.ctl.refresh(force=True)
+        sc.sel = 3
+        sc.key(keys.RIGHT, self.g)
+        self.assertEqual(self.g.stack[-1].lines[0], "stop the session")
+        self.assertEqual(wr.storage(), "internal")
+
+    def test_with_no_database_yet_the_setting_just_changes(self):
+        sc = self.scene()
+        sc.sel = 3
+        sc.key(keys.RIGHT, self.g)
+        self.assertEqual((wr.storage(), sc.asking, self.moves), ("card", None, []))
+
+    def test_a_database_on_the_card_already_is_used_and_not_overwritten(self):
+        self.make_db()
+        other = store.Store(store.path_for("card"))
+        other.add([net(7)], FIX, self.now)
+        other.close()
+        sc = self.scene()
+        sc.sel = 3
+        sc.key(keys.RIGHT, self.g)
+        self.assertEqual(wr.storage(), "card")
+        self.assertIn("the other stays", self.g.stack[-1].lines)
+        self.assertTrue(os.path.exists(store.path_for("internal")))   # both are still there
+        self.assertEqual(self.moves, [])
+
+    def test_a_failed_move_is_said_and_the_database_stays(self):
+        self.make_db()
+
+        def fail(src, dst):
+            raise OSError(28, "No space left on device")
+        sc = self.scene(move=fail)
+        sc.sel = 3
+        sc.key(keys.RIGHT, self.g)
+        sc.key(keys.OK, self.g)
+        self.tick(sc)
+        self.assertEqual(wr.storage(), "internal")
+        self.assertEqual(self.g.stack[-1].lines[0], "not moved:")
+        self.assertIn("nothing was lost", self.g.stack[-1].lines)
+        self.assertFalse(sc.busy)
+        self.assertTrue(os.path.exists(store.path_for("internal")))
+
+    def test_while_moving_the_keys_wait(self):
+        self.make_db()
+        pending = []
+        sc = wm.Settings(self.ctl(), spawn=pending.append, move=self.fake_move)
+        sc.sel = 3
+        sc.key(keys.RIGHT, self.g)
+        sc.key(keys.OK, self.g)
+        self.assertTrue(sc.busy)
+        self.draw(sc)
+        sc.key(keys.DOWN, self.g)
+        sc.key(keys.OK, self.g)
+        self.assertEqual((sc.sel, wr.detailed()), (3, True))
+        pending[0]()
+        self.assertFalse(sc.busy)
+
+    def test_a_session_does_not_start_when_the_card_is_gone_and_the_screen_says_so(self):
+        wr.set_setting("storage", "card")
+        self.mounted = False
+        ctl = self.ctl()
+        ctl.run_cmd = lambda command: 3
+        s = wm.Session(ctl)
+        s.key(keys.OK, self.g)
+        self.assertIn("no memory card", s.lines())
+
+
 class Screens(Base):
     def test_empty(self):
         self.assertEqual(wm.Statistics().rows(self.g), ["nothing stored yet"])
@@ -170,6 +455,15 @@ class Screens(Base):
         self.assertEqual(g.values, [])
         self.assertEqual(wm.export("csv", self.g).title, "Export")
         self.assertEqual(self.g.deeds, [])
+
+    def test_statistics_show_the_detail_when_there_is_some(self):
+        self.fill()
+        self.assertIn("scans 2, seen 3", wm.Statistics().rows(self.g))
+        os.remove(self.db)
+        s = store.Store(self.db, detailed=False)
+        s.add([net(1)], FIX, self.now)
+        s.close()
+        self.assertNotIn("scans", " ".join(r for r in wm.Statistics().rows(self.g) if isinstance(r, str)))
 
     def test_statistics_and_list_and_detail(self):
         self.fill()
@@ -213,7 +507,7 @@ class Screens(Base):
             deed = data["deed"]
 
         menu = wm.create(Module())
-        self.assertEqual([i[0] for i in menu.items], ["Session", "Statistics", "New networks", "Networks", "Export"])
+        self.assertEqual([i[0] for i in menu.items], ["Session", "Settings", "Statistics", "New networks", "Networks", "Export"])
         for name, factory in [(i[0], i[1]) for i in menu.items]:
             self.draw(factory(self.g))
         self.assertIn("wardrive_network", data["deeds"])

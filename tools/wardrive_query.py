@@ -5,6 +5,7 @@
     wardrive_query.py wardrive.db find --ssid '^cafe' --security OPEN --since 2026-12-16
     wardrive_query.py wardrive.db find --near 50.0,15.0,300 --format csv > near.csv
     wardrive_query.py wardrive.db find --vendor 'tp-link|d-link' --security OPEN
+    wardrive_query.py wardrive.db locate --track tracks/*.jsonl --min-sightings 3
     wardrive_query.py wardrive.db weak
     wardrive_query.py wardrive.db dups --min-aps 3
     wardrive_query.py wardrive.db sql "SELECT channel, COUNT(*) FROM networks GROUP BY 1"
@@ -19,6 +20,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import locate  # noqa: E402
 import oui  # noqa: E402
 import wardrive_data as wd  # noqa: E402
 
@@ -133,6 +135,37 @@ def cmd_dups(con, a):
     out(rows, ["ssid", "access_points", "span_m", "security"], a.format)
 
 
+def estimates(con, a):
+    """(rows of the networks, {bssid: Estimate}) for the filters and the options of locate; needs the detail tables."""
+    if not wd.has_detail(con):
+        raise ValueError("this database has no sightings (it is from before gothi-wardrive 0.4, or the detail was switched off)")
+    rows = {r["bssid"]: r for r in wd.select(con, a)}
+    obs = wd.observations(con, a)
+    if a.track:
+        track = locate.load_track(a.track)
+        obs = {b: locate.fill_from_track(o, track, a.max_gap) for b, o in obs.items()}
+    found = {}
+    for bssid, o in obs.items():
+        e = locate.estimate(o, a.method, a.max_eph, a.max_speed, a.top or None, a.gamma)
+        if e is not None and sum(1 for x in o if x.lat is not None and x.signal is not None) >= a.min_sightings:
+            found[bssid] = e
+    return rows, found
+
+
+def cmd_locate(con, a):
+    """A better place for each network from all its sightings, with how far it moved from the stored one and how uncertain it is."""
+    rows, found = estimates(con, a)
+    table = []
+    for bssid, e in sorted(found.items(), key=lambda kv: (rows[kv[0]]["ssid"].lower(), kv[0])):
+        r = rows[bssid]
+        shift = None if r["lat"] is None else round(wd.distance_m(r["lat"], r["lon"], e.lat, e.lon))
+        table.append([bssid, oui.vendor(bssid), r["ssid"] or "(hidden)", round(e.lat, 6), round(e.lon, 6), round(e.radius_m), e.n, shift])
+    out(table, ["bssid", "vendor", "ssid", "lat", "lon", "radius_m", "sightings", "shift_m"], a.format)
+    if a.format == "table":
+        shifts = sorted(r[7] for r in table if r[7] is not None)
+        print("%d network(s) placed%s" % (len(table), ", median shift %d m from the stored place" % shifts[len(shifts) // 2] if shifts else ""), file=sys.stderr)
+
+
 def cmd_sql(con, a):
     try:
         cur = con.execute(a.query)
@@ -140,6 +173,20 @@ def cmd_sql(con, a):
         sys.exit("error: %s" % e)
     headers = [d[0] for d in cur.description or []]
     out([list(r) for r in cur.fetchall()], headers, a.format)
+
+
+def locate_args(p, track=True):
+    """The options that say how a place is worked out; shared with wardrive_map.py (--estimate)."""
+    g = p.add_argument_group("how to place a network")
+    g.add_argument("--method", choices=locate.METHODS, default="centroid", help="centroid (default): weighted mean of the loudest sightings; strongest: the loudest one")
+    g.add_argument("--top", type=int, default=5, metavar="N", help="centroid of the N loudest sightings (default 5, 0 = all)")
+    g.add_argument("--gamma", type=float, default=1.0, help="weight = power ** gamma (default 1)")
+    g.add_argument("--max-eph", type=float, metavar="M", help="drop sightings whose GPS error is larger or unknown")
+    g.add_argument("--max-speed", type=float, metavar="MS", help="drop sightings taken faster than this (m/s)")
+    g.add_argument("--min-sightings", type=int, default=1, metavar="N", help="place only networks with at least N sightings that have a position")
+    if track:
+        g.add_argument("--track", nargs="*", default=[], metavar="JSONL", help="gothi-gps tracks that give a position to scans made without a fix")
+    g.add_argument("--max-gap", type=float, default=10.0, metavar="S", help="a track point further away in time than this is not used (default 10 s)")
 
 
 def main(argv=None):
@@ -161,6 +208,9 @@ def main(argv=None):
     p.add_argument("--top", type=int, default=15, metavar="N", help="how many vendors to list (default 15)")
     p.set_defaults(run=cmd_stats)
     common(sub.add_parser("weak", help="open, WEP and WPA-only networks")).set_defaults(run=cmd_weak)
+    p = common(sub.add_parser("locate", help="place the networks from all their sightings (needs gothi-wardrive 0.4 data)"))
+    locate_args(p)
+    p.set_defaults(run=cmd_locate)
     p = common(sub.add_parser("dups", help="the same name on several access points"))
     p.add_argument("--min-aps", type=int, default=2, metavar="N")
     p.set_defaults(run=cmd_dups)

@@ -80,6 +80,26 @@ def assisted():
     return read_json(settings_file()).get("assisted") is True
 
 
+def detailed():
+    """Whether every scan is stored in detail (scans and sightings), on by default: without them no later, better placing of a network is possible."""
+    return read_json(settings_file()).get("detailed") is not False
+
+
+def storage():
+    """Where the database is: "internal" (default) or "card"."""
+    return wardrive.CARD_NAME if read_json(settings_file()).get("storage") == wardrive.CARD_NAME else wardrive.INTERNAL
+
+
+def db_path():
+    """The database of the session and the screens: GOTHI_WARDRIVE_DB (tests), else by the setting."""
+    return os.environ.get("GOTHI_WARDRIVE_DB") or wardrive.path_for(storage())
+
+
+def db_ready():
+    """False when the database is on the memory card and the card is not in: a session then does not start (it would write to the wrong place)."""
+    return bool(os.environ.get("GOTHI_WARDRIVE_DB")) or storage() != wardrive.CARD_NAME or wardrive.card_present()
+
+
 def satellites(path=None):
     """(used, in view) as the running track recorder reports them, (0, 0) without one."""
     st = read_json(path or os.path.join(state_dir(), "gps-track.json"))
@@ -93,7 +113,7 @@ def read_fix(now, path=None, max_age=FIX_MAX_AGE):
         return None
     if now - st.get("fix_time", st.get("updated", 0)) > max_age:
         return None
-    return {"lat": st["lat"], "lon": st["lon"], "alt": st.get("alt"), "accuracy": st.get("accuracy")}
+    return {"lat": st["lat"], "lon": st["lon"], "alt": st.get("alt"), "accuracy": st.get("accuracy"), "speed": st.get("speed"), "sats": st.get("su")}
 
 
 def battery_percent():
@@ -176,7 +196,7 @@ def run(ready, own_recorder, every=PERIOD):
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
-    store = wardrive.Store(os.environ.get("GOTHI_WARDRIVE_DB"))
+    store = wardrive.Store(db_path(), detailed=detailed())
     st = new_status(time.time())
     st["own_recorder"] = own_recorder
     with open(pid_file(), "w") as f:
@@ -199,10 +219,13 @@ def run(ready, own_recorder, every=PERIOD):
 
 
 def start():
-    """0: runs (started now or before), 1: it did not come up. The command line of the child keeps `wardrive_run`, so read_pid knows it."""
+    """0: runs (started now or before), 1: it did not come up, 3: the database is on a memory card that is not in. The command line of the child keeps `wardrive_run`, so read_pid knows it."""
     if read_pid():
         return 0
     os.makedirs(state_dir(), exist_ok=True)
+    if not db_ready():
+        write_json(status_file(), dict(read_json(status_file()), running=False, error="no memory card"))
+        return 3
     own = recorder("status") == 1 and recorder("start", *(["--assisted"] if assisted() else [])) == 0
     r, w = os.pipe()
     if os.fork() == 0:

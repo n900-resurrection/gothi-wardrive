@@ -36,13 +36,13 @@ class Fix(unittest.TestCase):
         self.path = os.path.join(d, "gps-track.json")
 
     def write(self, **kw):
-        wr.write_json(self.path, dict({"running": True, "mode": 3, "lat": 50.0, "lon": 15.0, "alt": 200.0, "accuracy": 9.0,
+        wr.write_json(self.path, dict({"running": True, "mode": 3, "lat": 50.0, "lon": 15.0, "alt": 200.0, "accuracy": 9.0, "speed": 3.5, "su": 5,
                                        "fix_time": 100.0, "updated": 100.0}, **kw))
 
     def test_only_a_recent_fix_of_a_running_recorder_counts(self):
         self.assertIsNone(wr.read_fix(100, self.path))                 # no file
         self.write()
-        self.assertEqual(wr.read_fix(104, self.path), {"lat": 50.0, "lon": 15.0, "alt": 200.0, "accuracy": 9.0})
+        self.assertEqual(wr.read_fix(104, self.path), {"lat": 50.0, "lon": 15.0, "alt": 200.0, "accuracy": 9.0, "speed": 3.5, "sats": 5})
         self.assertIsNone(wr.read_fix(106, self.path))                 # old, although "updated" may be rewritten
         self.write(updated=500.0)
         self.assertIsNone(wr.read_fix(500, self.path))
@@ -127,6 +127,61 @@ class RealProcess(unittest.TestCase):
         s = wardrive.Store(os.environ["GOTHI_WARDRIVE_DB"])
         self.assertEqual(len(s.rows()), 1)
         s.close()
+
+
+class Settings(unittest.TestCase):
+    """The settings of the session: detail on by default, the database inside the phone by default, a missing card stops a start."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.env = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(self.env)))
+        os.environ.pop("GOTHI_WARDRIVE_DB", None)
+        os.environ["GOTHI_STATE_DIR"] = self.d
+        self.card = os.path.join(self.d, "card")
+        os.mkdir(self.card)
+        self.old_card = wardrive.CARD
+        wardrive.CARD = self.card
+        self.addCleanup(setattr, wardrive, "CARD", self.old_card)
+
+    def test_defaults(self):
+        self.assertTrue(wr.detailed())
+        self.assertEqual(wr.storage(), "internal")
+        self.assertEqual(wr.db_path(), wardrive.default_path())
+        self.assertTrue(wr.db_ready())
+
+    def test_detail_can_be_switched_off(self):
+        wr.set_setting("detailed", False)
+        self.assertFalse(wr.detailed())
+        wr.set_setting("detailed", True)
+        self.assertTrue(wr.detailed())
+
+    def test_card_setting_chooses_the_path_and_needs_a_mounted_card(self):
+        wr.set_setting("storage", "card")
+        self.assertEqual(wr.storage(), "card")
+        self.assertEqual(wr.db_path(), os.path.join(self.card, "gothi", "wardrive", "wardrive.db"))
+        self.assertFalse(wr.db_ready())                                # an empty mount point is not a card
+        real = wardrive.os.path.ismount
+        wardrive.os.path.ismount = lambda p: p == self.card
+        self.addCleanup(setattr, wardrive.os.path, "ismount", real)
+        self.assertTrue(wr.db_ready())
+
+    def test_a_bad_value_means_the_phone(self):
+        wr.set_setting("storage", "somewhere")
+        self.assertEqual(wr.storage(), "internal")
+
+    def test_the_test_variable_wins(self):
+        wr.set_setting("storage", "card")
+        os.environ["GOTHI_WARDRIVE_DB"] = "/x/y.db"
+        self.assertEqual(wr.db_path(), "/x/y.db")
+        self.assertTrue(wr.db_ready())
+
+    def test_start_refuses_without_the_card_and_says_why(self):
+        wr.set_setting("storage", "card")
+        self.assertEqual(wr.start(), 3)
+        self.assertEqual(wr.read_json(wr.status_file())["error"], "no memory card")
+        self.assertIsNone(wr.read_pid())
 
 
 if __name__ == "__main__":

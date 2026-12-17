@@ -17,6 +17,7 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 sys.path.insert(0, os.path.join(HERE, "..", "module", "wardrive"))
+import locate  # noqa: E402
 import oui  # noqa: E402
 import oui_update  # noqa: E402
 import wardrive_data as wd  # noqa: E402
@@ -297,7 +298,7 @@ def test_map_rows_only_positioned_and_filtered(con):
     nets, _ = wm.load(con, parse("--security", "OPEN", "--max-accuracy", "9"))
     assert [n[3] for n in nets] == ["aa:00:00:00:00:01"]
     row = nets[0]
-    assert len(row) == 12 and row[0] == pytest.approx(10.0001) and row[7] == 8
+    assert len(row) == 13 and row[0] == pytest.approx(10.0001) and row[7] == 8
 
 
 def test_map_page_cannot_be_broken_out_of_by_a_name(tmp_path, db, monkeypatch):
@@ -473,3 +474,262 @@ def test_find_and_stats_show_the_vendor(capsys, db):
 def test_map_rows_carry_the_vendor(con):
     nets, _ = wm.load(con, parse("--vendor", "maker"))
     assert {n[11] for n in nets} == {"Example Maker"}
+
+
+# ---- locate.py: placing a network from its sightings ---------------------------------------------------------------
+
+M = locate.M_PER_DEG
+
+
+def sim_drive(rng, offset, gps=30.0, shadow=6.0, speed=7.0, period=7.0, length=400.0, heading=0.0, p0=-30.0, n=3.0):
+    """Sightings of an access point at (0, 0) metres from a drive along a straight line at distance `offset` (heading 0: along x, 90: along y).
+    The signal falls with the log of the distance and has log-normal shadowing; the GPS error is a correlated random walk, as a real one is
+    (it drifts, it does not jump), with the error estimate `eph` roughly telling its size."""
+    import math
+    obs, ex, ey, t, d = [], 0.0, 0.0, 0.0, -length / 2
+    c, sn = math.cos(math.radians(heading)), math.sin(math.radians(heading))
+    while d < length / 2:
+        x, y = d * c - offset * sn, d * sn + offset * c
+        dist = max(3.0, math.hypot(x, y))
+        rssi = p0 - 10 * n * math.log10(dist) + rng.gauss(0, shadow)
+        ex, ey = 0.9 * ex + rng.gauss(0, gps * 0.44), 0.9 * ey + rng.gauss(0, gps * 0.44)
+        if rssi > -92:
+            obs.append(locate.Obs(t, int(round(rssi)), (y + ey) / M, (x + ex) / M, max(8.0, abs(rng.gauss(gps, 10))), speed))
+        d += speed * period
+        t += period
+    return obs
+
+
+def error_m(e):
+    import math
+    return math.hypot(e.lat * M, e.lon * M)     # the truth is (0, 0); longitude at the equator needs no cosine
+
+
+def O(ts, signal, lat, lon, eph=10.0, speed=1.0):
+    return locate.Obs(ts, signal, lat, lon, eph, speed)
+
+
+def test_estimate_of_nothing_is_none():
+    assert locate.estimate([]) is None
+    assert locate.estimate([O(0, -50, None, None)]) is None            # no position
+    assert locate.estimate([O(0, None, 1.0, 1.0)]) is None             # no signal
+
+
+def test_strongest_is_the_loudest_and_the_earlier_wins_a_tie():
+    obs = [O(5, -60, 1.0, 1.0), O(1, -50, 2.0, 2.0, eph=7.0), O(3, -50, 3.0, 3.0), O(2, -80, 4.0, 4.0)]
+    e = locate.estimate(obs, "strongest")
+    assert (e.lat, e.lon, e.radius_m, e.n, e.method) == (2.0, 2.0, 7.0, 1, "strongest")
+
+
+def test_centroid_of_equal_sightings_is_their_mean_and_the_radius_their_scatter():
+    e = locate.estimate([O(0, -50, 10.0, 20.0), O(1, -50, 10.0002, 20.0), O(2, -50, 10.0, 20.0002), O(3, -50, 10.0002, 20.0002)], gamma=0)
+    assert (e.lat, e.lon) == pytest.approx((10.0001, 20.0001), abs=1e-9)
+    assert e.n == 4
+    assert e.radius_m == pytest.approx(((0.0001 * M) ** 2 + (0.0001 * M * 0.9848) ** 2) ** 0.5, rel=0.02)   # the half diagonal of a 22 x 22 m square
+
+
+def test_a_louder_and_better_fix_pulls_the_estimate():
+    loud = [O(0, -40, 10.0, 20.0, eph=10), O(1, -70, 10.001, 20.0, eph=10)]
+    assert locate.estimate(loud).lat == pytest.approx(10.0, abs=2e-6)         # 30 dB is a factor 1000 in power
+    precise = [O(0, -50, 10.0, 20.0, eph=10), O(1, -50, 10.001, 20.0, eph=40)]
+    assert 10.0 < locate.estimate(precise, gamma=0).lat < 10.0003            # the fix of 10 m counts 16 times as much as the one of 40 m
+
+
+def test_top_keeps_only_the_loudest():
+    obs = [O(i, -50 - i, 10.0 + i * 0.01, 20.0) for i in range(10)]
+    assert locate.estimate(obs, top=2, gamma=0).n == 2
+    assert locate.estimate(obs, top=None, gamma=0).n == 10
+    assert locate.estimate(obs, top=2, gamma=0).lat == pytest.approx(10.005)
+
+
+def test_filters_drop_bad_fixes_and_fast_scans():
+    obs = [O(0, -50, 10.0, 20.0, eph=10, speed=1), O(1, -40, 11.0, 21.0, eph=90, speed=1), O(2, -45, 12.0, 22.0, eph=10, speed=30), O(3, -60, 13.0, 23.0, eph=None)]
+    assert locate.estimate(obs, "strongest", max_eph=50).lat == 12.0
+    assert locate.estimate(obs, "strongest", max_eph=50, max_speed=10).lat == 10.0
+    assert locate.estimate(obs, "strongest", max_speed=10).lat == 11.0         # no error estimate: only max_eph drops it
+    assert locate.estimate([O(0, -50, 1.0, 1.0, eph=None)], max_eph=50) is None
+
+
+def test_a_missing_error_estimate_is_trusted_as_the_default():
+    a = locate.estimate([O(0, -50, 10.0, 20.0, eph=None), O(1, -50, 10.001, 20.0, eph=locate.DEFAULT_EPH)], gamma=0)
+    assert a.lat == pytest.approx(10.0005)
+
+
+def test_unknown_method_is_a_value_error():
+    with pytest.raises(ValueError):
+        locate.estimate([O(0, -50, 1.0, 1.0)], "magic")
+
+
+def test_averaging_beats_the_loudest_point_on_simulated_drives():
+    import random
+    rng = random.Random(7)
+    strongest, centroid = [], []
+    for _ in range(400):
+        obs = sim_drive(rng, rng.choice([10, 25, 40, 60, 80]))
+        if len(obs) >= 3:
+            strongest.append(error_m(locate.estimate(obs, "strongest")))
+            centroid.append(error_m(locate.estimate(obs)))
+    assert len(centroid) > 300
+    mean = lambda v: sum(v) / len(v)
+    assert mean(centroid) < mean(strongest) * 0.97        # measured: about 8 % better; the margin keeps the test from flapping
+    assert sorted(centroid)[int(len(centroid) * 0.9)] < sorted(strongest)[int(len(strongest) * 0.9)]    # and the bad cases are less bad
+
+
+def test_two_crossing_passes_place_an_access_point_better_than_one():
+    import random
+    rng = random.Random(3)
+    one, two = [], []
+    for _ in range(300):
+        off = rng.choice([20, 40, 60])
+        a = sim_drive(rng, off, heading=0)
+        b = sim_drive(rng, off, heading=90)
+        if len(a) >= 3 and len(b) >= 3:
+            one.append(error_m(locate.estimate(a)))
+            two.append(error_m(locate.estimate(a + b)))
+    assert sum(two) / len(two) < sum(one) / len(one) * 0.85
+
+
+def test_the_radius_grows_with_the_scatter_of_the_evidence():
+    import random
+    rng = random.Random(5)
+    clean = [locate.estimate(sim_drive(rng, 20, gps=8, shadow=2)).radius_m for _ in range(80)]
+    noisy = [locate.estimate(sim_drive(rng, 20, gps=50, shadow=9)).radius_m for _ in range(80)]
+    assert sum(noisy) / len(noisy) > sum(clean) / len(clean) * 1.5
+
+
+# ---- a track fills in the scans made without a fix --------------------------------------------------------------
+
+def write_track(path, points):
+    with open(path, "w") as f:
+        f.write('{"v":1,"name":"test","app":"gothi-gps"}\n')
+        for t, lat, lon, eph in points:
+            f.write(json.dumps({"t": t, "lat": lat, "lon": lon, "m": 3, "eph": eph}) + "\n")
+
+
+def test_fill_from_track_interpolates_between_close_points(tmp_path):
+    write_track(tmp_path / "a.jsonl", [(100.0, 10.0, 20.0, 10), (104.0, 10.0004, 20.0, 30), (200.0, 10.01, 20.0, 5)])
+    track = locate.load_track([str(tmp_path / "a.jsonl")])
+    obs = [O(102, -50, None, None, None), O(100, -50, None, None, None), O(150, -50, None, None, None), O(99, -50, None, None, None),
+           O(103, -50, 55.0, 66.0, 7.0)]
+    out = locate.fill_from_track(obs, track, max_gap=10)
+    assert (out[0].lat, out[0].lon, out[0].eph) == (pytest.approx(10.0002), 20.0, 30)    # half way, the worse error
+    assert out[1].lat == 10.0                                                             # exactly on a point
+    assert out[2].lat is None                                                             # 46 s from the next point: not guessed across
+    assert out[3].lat is None                                                             # before the track began
+    assert out[4].lat == 55.0                                                             # already placed: untouched
+
+
+def test_load_track_skips_what_is_not_a_point(tmp_path):
+    (tmp_path / "t.jsonl").write_text('{"v":1}\nnot json\n[1,2]\n{"t":5,"lat":1.0,"lon":2.0}\n{"t":1,"lat":3.0,"lon":4.0,"eph":9}\n')
+    assert locate.load_track([str(tmp_path / "t.jsonl")]) == [(1.0, 3.0, 4.0, 9), (5.0, 1.0, 2.0, None)]
+
+
+# ---- the sightings in the database, the locate command and the map ------------------------------------------------
+
+@pytest.fixture
+def detail_db(tmp_path):
+    """Three networks heard in four scans each along a made-up street; one scan of the street has no position."""
+    path = str(tmp_path / "detail.db")
+    st = wardrive_store.Store(path)
+    base = 1797000000
+    for i in range(4):
+        fixed = fix(10.0 + i * 0.0005, 20.0, accuracy=10 + 10 * i)
+        nets = [net("ee:00:00:00:00:01", "Alpha", signal=-50 - 5 * abs(i - 1)), net("ee:00:00:00:00:02", "Beta", signal=-60 - 3 * i)]
+        if i == 3:
+            nets.append(net("ee:00:00:00:00:03", "Gamma", signal=-70))
+        st.add(nets, fixed if i < 3 else None, now=base + 7 * i)      # the last scan came without a position
+    st.commit()
+    st.db.close()
+    return path
+
+
+def test_observations_group_the_sightings_by_network(detail_db):
+    con = wd.open_db(detail_db)
+    obs = wd.observations(con, parse())
+    assert sorted(obs) == ["ee:00:00:00:00:01", "ee:00:00:00:00:02", "ee:00:00:00:00:03"]
+    assert [o.ts for o in obs["ee:00:00:00:00:01"]] == sorted(o.ts for o in obs["ee:00:00:00:00:01"])
+    assert len(obs["ee:00:00:00:00:01"]) == 4 and obs["ee:00:00:00:00:01"][3].lat is None
+    assert list(wd.observations(con, parse("--ssid", "^alpha"))) == ["ee:00:00:00:00:01"]
+    con.close()
+
+
+def test_has_detail_is_false_for_an_old_or_switched_off_database(tmp_path, detail_db):
+    con = wd.open_db(detail_db)
+    assert wd.has_detail(con)
+    con.close()
+    old = str(tmp_path / "old.db")
+    st = wardrive_store.Store(old, detailed=False)
+    st.add([net("ee:00:00:00:00:09", "X")], fix(1.0, 2.0))
+    st.close()
+    con = wd.open_db(old)
+    assert not wd.has_detail(con)
+    con.close()
+
+
+def test_the_locate_command_places_networks_and_says_how_far_they_moved(capsys, detail_db):
+    rows = json.loads(run(capsys, detail_db, "locate", "--format", "json", "--ssid", "alpha").out)
+    assert len(rows) == 1 and rows[0]["sightings"] == 3 and rows[0]["radius_m"] > 0
+    assert 10.0 < rows[0]["lat"] < 10.0011 and rows[0]["lon"] == pytest.approx(20.0)
+    assert rows[0]["shift_m"] is not None and rows[0]["vendor"] == "(local)"
+
+
+def test_locate_with_a_track_uses_the_scan_without_a_position(capsys, detail_db, tmp_path):
+    base = 1797000000
+    write_track(tmp_path / "t.jsonl", [(base + 18, 10.002, 20.0, 12), (base + 24, 10.0022, 20.0, 12)])
+    without = json.loads(run(capsys, detail_db, "locate", "--format", "json").out)
+    withtrack = json.loads(run(capsys, detail_db, "locate", "--format", "json", "--track", str(tmp_path / "t.jsonl")).out)
+    assert {r["ssid"] for r in without} == {"Alpha", "Beta"}          # Gamma was heard only in the scan without a position
+    assert {r["ssid"] for r in withtrack} == {"Alpha", "Beta", "Gamma"}
+    gamma = [r for r in withtrack if r["ssid"] == "Gamma"][0]
+    assert gamma["lat"] == pytest.approx(10.0021, abs=1e-6) and gamma["shift_m"] is None      # half way between the points at base+18 and base+24
+
+
+def test_locate_options(capsys, detail_db):
+    def ssids(*argv):
+        return {r["ssid"] for r in json.loads(run(capsys, detail_db, "locate", "--format", "json", *argv).out)}
+    strongest = json.loads(run(capsys, detail_db, "locate", "--format", "json", "--method", "strongest", "--ssid", "alpha").out)[0]
+    assert strongest["sightings"] == 1
+    assert ssids("--min-sightings", "3") == {"Alpha", "Beta"}          # three sightings with a position each
+    assert ssids("--min-sightings", "4") == set()                      # the fourth scan had none
+    assert ssids("--max-eph", "5") == set()                            # no fix was that good
+    assert ssids("--max-eph", "25") == {"Alpha", "Beta"}
+    assert ssids("--ssid", "nothing like it") == set()
+
+
+def test_locate_on_a_database_without_sightings_says_so(db, tmp_path):
+    old = str(tmp_path / "old.db")
+    st = wardrive_store.Store(old, detailed=False)
+    st.add([net("ee:00:00:00:00:09", "X")], fix(1.0, 2.0))
+    st.close()
+    with pytest.raises(SystemExit) as e:
+        wq.main([old, "locate"])
+    assert "no sightings" in str(e.value)
+
+
+def test_the_map_can_draw_estimates_with_their_spread(detail_db, tmp_path, monkeypatch):
+    con = wd.open_db(detail_db)
+    nets, total = wm.load(con, wq_args(detail_db, "--min-sightings", "3"), estimate=True)
+    assert total == 3 and len(nets) == 2
+    alpha = [n for n in nets if n[2] == "Alpha"][0]
+    assert alpha[12] == 3 and alpha[7] > 0                                # the sightings used, the spread as the circle
+    stored, _ = wm.load(con, wq_args(detail_db))
+    assert {n[12] for n in stored} == {None}
+    con.close()
+
+
+def wq_args(path, *extra):
+    """The arguments of wardrive_map.py as it parses them (filters, locate options, --estimate)."""
+    import argparse
+    ap = argparse.ArgumentParser()
+    wd.add_filter_args(ap)
+    wq.locate_args(ap, track=False)
+    ap.add_argument("--track", nargs="*", default=[])
+    return ap.parse_args(list(extra))
+
+
+def test_the_map_page_with_estimate_runs_end_to_end(detail_db, tmp_path, monkeypatch):
+    out = tmp_path / "m.html"
+    monkeypatch.setattr(sys, "argv", ["wardrive_map.py", detail_db, "-o", str(out), "--estimate", "--min-sightings", "3"])
+    wm.main()
+    html = out.read_text(encoding="utf-8")
+    assert "placed from" in html and '"Alpha"' in html and '"Gamma"' not in html

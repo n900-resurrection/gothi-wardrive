@@ -24,19 +24,31 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import oui  # noqa: E402
 import wardrive_data as wd  # noqa: E402
+import wardrive_query as wq  # noqa: E402
 
 COLORS = {"OPEN": "#d62728", "WEP": "#ff7f0e", "WPA": "#bcbd22", "WPA2": "#2ca02c",
           "WPA/WPA2": "#17becf", "WPA2 EAP": "#1f77b4", "WPA/WPA2 EAP": "#9467bd"}
 
 
-def load(con, args):
-    """The networks with a position that pass the filters, as the rows the page draws, and the number of all networks."""
+def load(con, args, estimate=False):
+    """The networks with a position that pass the filters, as the rows the page draws, and the number of all networks.
+
+    With ``estimate`` the places are worked out from all the sightings (see locate.py and the options of ``wardrive_query.py locate``) and the circle of
+    a network is the spread of its sightings; otherwise they are the places stored by the phone and the circle is the GPS error of the fix."""
     nets = []
+    total = con.execute("SELECT COUNT(*) FROM networks").fetchone()[0]
+    if estimate:
+        rows, found = wq.estimates(con, args)
+        for bssid, e in found.items():
+            r = rows[bssid]
+            nets.append([round(e.lat, 6), round(e.lon, 6), r["ssid"], bssid, r["security"], r["channel"], r["best_signal"], round(e.radius_m), r["seen"],
+                         wd.fmt_time(r["first_seen"]), wd.fmt_time(r["last_seen"]), oui.vendor(bssid), e.n])
+        return nets, total
     for r in wd.select(con, args, positioned=True):
         nets.append([round(r["lat"], 6), round(r["lon"], 6), r["ssid"], r["bssid"], r["security"], r["channel"], r["best_signal"],
                      None if r["accuracy"] is None else round(r["accuracy"]), r["seen"],
-                     wd.fmt_time(r["first_seen"]), wd.fmt_time(r["last_seen"]), oui.vendor(r["bssid"])])
-    return nets, con.execute("SELECT COUNT(*) FROM networks").fetchone()[0]
+                     wd.fmt_time(r["first_seen"]), wd.fmt_time(r["last_seen"]), oui.vendor(r["bssid"]), None])
+    return nets, total
 
 
 def load_track(paths):
@@ -85,7 +97,7 @@ NETS.forEach(function(n){
     '<br>' + esc(sec) + ', channel ' + n[5] + '<br>best signal ' + n[6] + ' dBm' +
     '<br>position accuracy ' + (n[7] === null ? '?' : n[7] + ' m') +
     '<br>seen ' + n[8] + 'x<br>' + n[9] + ' &ndash; ' + n[10] +
-    (n[11] ? '<br>made by ' + esc(n[11]) : ''));
+    (n[11] ? '<br>made by ' + esc(n[11]) : '') + (n[12] ? '<br>placed from ' + n[12] + ' sightings' : ''));
   if (n[7]) m.on('popupopen', function(){ this._acc = L.circle([n[0], n[1]], {radius: n[7],
     color: col, weight: 1, fill: false, dashArray: '4'}).addTo(map); })
    .on('popupclose', function(){ if (this._acc) map.removeLayer(this._acc); });
@@ -118,15 +130,19 @@ def main():
     ap.add_argument("db", help="wardrive.db copied from the phone")
     ap.add_argument("-o", "--output", default="wardrive-map.html")
     ap.add_argument("--track", nargs="*", default=[], metavar="JSONL",
-                    help="GPS track files of gothi-gps (track-*.jsonl) drawn as lines")
+                    help="GPS track files of gothi-gps (track-*.jsonl) drawn as lines (with --estimate they also place scans made without a fix)")
     wd.add_filter_args(ap)
+    ap.add_argument("--estimate", action="store_true",
+                    help="place the networks from all their sightings instead of the place the phone stored (needs data of gothi-wardrive 0.4); "
+                         "the --track files then also give a position to scans made without a fix")
+    wq.locate_args(ap, track=False)
     ap.add_argument("--serve", nargs="?", type=int, const=8000, metavar="PORT",
                     help="serve the page on http://127.0.0.1:PORT (default 8000) and open the browser")
     a = ap.parse_args()
     try:
         con = wd.open_db(a.db)
         try:
-            nets, total = load(con, a)
+            nets, total = load(con, a, a.estimate)
         finally:
             con.close()
         tracks = load_track(a.track)

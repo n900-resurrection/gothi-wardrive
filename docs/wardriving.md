@@ -30,7 +30,10 @@ If the track recorder is not running, `start` **starts it** (so a wardriving ses
 **Store.** SQLite (in the standard library) in `~/MyDocs/gothi/wardrive/wardrive.db`:
 
 - `networks(bssid PRIMARY KEY, ssid, security, channel, best_signal, lat, lon, alt, first_seen, last_seen, seen)`: one row per BSSID, updated when a stronger sample arrives;
-- `samples(id, bssid, time, signal, lat, lon, accuracy)`: raw samples, off by default (a setting), because they grow fast.
+- `scans(id, ts, lat, lon, alt, eph, speed, sats)`: one row per scan with the position of that moment (empty without a fix), and
+  `sightings(scan_id, bssid, signal)`: one row per network heard in it (schema version 2, gothi-wardrive 0.4; on by default, the setting *Detail*). They replace the
+  `samples` table of the first plan: the position is not repeated for every network. About 2 MB for a long walk; the PC tools place the networks from them (`tools/locate.py`).
+- The database is one file, in `~/MyDocs/gothi/wardrive/` or, by the setting *Database*, on the memory card (`gothi/wardrive/`); moving it copies, checks and only then deletes.
 
 Writes are committed in batches of a few seconds, so a dead battery loses a few seconds, not the session. Everything stays on the phone.
 

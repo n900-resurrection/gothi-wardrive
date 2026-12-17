@@ -26,6 +26,7 @@ import re
 import sqlite3
 from datetime import datetime
 
+import locate
 import oui
 
 #: the columns of ``networks`` that :func:`select` returns, in this order
@@ -192,3 +193,26 @@ def select(con, args, positioned=False, order="last_seen DESC", limit=None):
     if limit:
         sql += " LIMIT %d" % limit
     return con.execute(sql, par).fetchall()
+
+
+def has_detail(con):
+    """True when the database has the tables ``scans`` and ``sightings`` (gothi-wardrive 0.4 and newer) and something in them."""
+    try:
+        return con.execute("SELECT 1 FROM sightings LIMIT 1").fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def observations(con, args, positioned=False):
+    """The sightings of the networks that pass the filters, as ``{bssid: [locate.Obs, ...]}``, each list in time order.
+
+    The filters are those of :func:`select` (they are applied to the networks); a sighting of a scan without a position has ``lat`` and ``lon`` None
+    unless it is filled from a track (``locate.fill_from_track``). Needs :func:`has_detail`; without the tables it raises ``sqlite3.OperationalError``."""
+    where, par = build_where(args, positioned)
+    rows = con.execute(
+        "SELECT g.bssid, s.ts, g.signal, s.lat, s.lon, s.eph, s.speed FROM sightings g JOIN scans s ON s.id = g.scan_id "
+        "WHERE g.bssid IN (SELECT bssid FROM networks WHERE %s) ORDER BY g.bssid, s.ts" % where, par)
+    out = {}
+    for bssid, ts, signal, lat, lon, eph, speed in rows:
+        out.setdefault(bssid, []).append(locate.Obs(ts, signal, lat, lon, eph, speed))
+    return out
