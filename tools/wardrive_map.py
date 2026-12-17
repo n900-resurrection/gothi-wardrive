@@ -22,6 +22,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oui  # noqa: E402
 import wardrive_data as wd  # noqa: E402
 
 COLORS = {"OPEN": "#d62728", "WEP": "#ff7f0e", "WPA": "#bcbd22", "WPA2": "#2ca02c",
@@ -34,7 +35,7 @@ def load(con, args):
     for r in wd.select(con, args, positioned=True):
         nets.append([round(r["lat"], 6), round(r["lon"], 6), r["ssid"], r["bssid"], r["security"], r["channel"], r["best_signal"],
                      None if r["accuracy"] is None else round(r["accuracy"]), r["seen"],
-                     wd.fmt_time(r["first_seen"]), wd.fmt_time(r["last_seen"])])
+                     wd.fmt_time(r["first_seen"]), wd.fmt_time(r["last_seen"]), oui.vendor(r["bssid"])])
     return nets, con.execute("SELECT COUNT(*) FROM networks").fetchone()[0]
 
 
@@ -83,7 +84,8 @@ NETS.forEach(function(n){
   m.bindPopup('<b>' + (n[2] ? esc(n[2]) : '<i>hidden</i>') + '</b><br>' + esc(n[3]) +
     '<br>' + esc(sec) + ', channel ' + n[5] + '<br>best signal ' + n[6] + ' dBm' +
     '<br>position accuracy ' + (n[7] === null ? '?' : n[7] + ' m') +
-    '<br>seen ' + n[8] + 'x<br>' + n[9] + ' &ndash; ' + n[10]);
+    '<br>seen ' + n[8] + 'x<br>' + n[9] + ' &ndash; ' + n[10] +
+    (n[11] ? '<br>made by ' + esc(n[11]) : ''));
   if (n[7]) m.on('popupopen', function(){ this._acc = L.circle([n[0], n[1]], {radius: n[7],
     color: col, weight: 1, fill: false, dashArray: '4'}).addTo(map); })
    .on('popupclose', function(){ if (this._acc) map.removeLayer(this._acc); });

@@ -41,14 +41,15 @@ standard library, open the database **read-only** and never touch the phone.
 python3 tools/wardrive_query.py wardrive.db stats                       # counts by security, channel, day; positions, signal, accuracy
 python3 tools/wardrive_query.py wardrive.db find --ssid '^cafe' --security OPEN --since 2026-12-16
 python3 tools/wardrive_query.py wardrive.db find --near 50.0,15.0,300 --format csv > near.csv
+python3 tools/wardrive_query.py wardrive.db find --vendor 'tp-link|zyxel' --security OPEN   # by the maker of the device
 python3 tools/wardrive_query.py wardrive.db weak                        # open, WEP and WPA-only networks
 python3 tools/wardrive_query.py wardrive.db dups --min-aps 3            # one name on several access points, and how far apart they are
 python3 tools/wardrive_query.py wardrive.db sql "SELECT channel, COUNT(*) FROM networks GROUP BY 1"
 ```
 
-The filters are the same in every command: `--ssid REGEX`, `--bssid PREFIX`, `--security`, `--channel`, `--hidden` / `--named`, `--min-signal`, `--min-seen`,
+The filters are the same in every command: `--ssid REGEX`, `--bssid PREFIX`, `--vendor REGEX`, `--security`, `--channel`, `--hidden` / `--named`, `--min-signal`, `--min-seen`,
 `--since` / `--until` (local time), `--positioned` / `--unpositioned`, `--max-accuracy`, `--near LAT,LON,METRES`, `--bbox S,W,N,E`; they are ANDed.
-`--format table|csv|json`. The table of `networks` is described in [docs/wardriving.md](docs/wardriving.md).
+`--format table|csv|json`. `vendor(bssid)` is also an SQL function for the `sql` command. The table of `networks` is described in [docs/wardriving.md](docs/wardriving.md).
 
 **`wardrive_map.py`** draws the database on a map, with the same filters:
 
@@ -60,6 +61,11 @@ python3 tools/wardrive_map.py wardrive.db -o map.html --serve --track tracks/*.j
 file. Each network is a dot coloured by its security and sized by its signal; a click shows the name, BSSID, channel, signal, how many times it was seen and,
 as a circle, how accurate the position is. The panel on the right switches the security types and the track on and off. Networks without a position are
 not drawn. The page loads Leaflet and the tiles from the internet; the HTML holds positions and names, so keep it private.
+
+**Vendors, offline.** The maker of a device comes from the first bytes of its BSSID and the public list of the IEEE Registration Authority, kept in
+`tools/oui.tsv.gz` (MA-L, MA-M and MA-S blocks, the longest prefix wins). A BSSID with the "locally administered" bit set, typical of the extra networks
+of one access point, has no maker and shows as `(local)`. `python3 -I tools/oui_update.py` refreshes the list from `standards-oui.ieee.org` (the only
+thing in the tools that uses the internet; nothing about you is sent).
 
 Tests of the tools (pytest, a made-up database): `python3 -m pytest tests/tools_test.py` (add `--cov=tools` for the coverage).
 

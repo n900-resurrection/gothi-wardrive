@@ -26,6 +26,8 @@ import re
 import sqlite3
 from datetime import datetime
 
+import oui
+
 #: the columns of ``networks`` that :func:`select` returns, in this order
 COLUMNS = "bssid, ssid, security, channel, best_signal, lat, lon, alt, accuracy, first_seen, last_seen, seen"
 
@@ -43,12 +45,14 @@ def open_db(path):
     """Open the database at ``path`` read-only and return the connection (rows are ``sqlite3.Row``, so ``row["ssid"]`` works).
 
     Read-only twice over: the file is opened with ``mode=ro`` (a missing file is an error, never created) and ``PRAGMA query_only`` refuses writes.
-    Two SQL functions are added for the filters and for your own queries: ``dist_m(lat1, lon1, lat2, lon2)`` in metres and ``regexp(pattern, text)``
-    (case ignored). Raises ``sqlite3.Error`` when the file is not a SQLite database or has no table ``networks``; the connection is closed in that case."""
+    Three SQL functions are added for the filters and for your own queries: ``dist_m(lat1, lon1, lat2, lon2)`` in metres, ``regexp(pattern, text)``
+    (case ignored) and ``vendor(bssid)``, the maker of the device from the offline IEEE list of ``oui.py`` (NULL when unknown, ``'(local)'`` for a locally
+    administered address). Raises ``sqlite3.Error`` when the file is not a SQLite database or has no table ``networks``; the connection is closed in that case."""
     con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA query_only=1")
     con.create_function("dist_m", 4, lambda a, b, c, d: None if None in (a, b, c, d) else distance_m(a, b, c, d))
+    con.create_function("vendor", 1, oui.vendor)
     con.create_function("regexp", 2, lambda pat, s: s is not None and re.search(pat, s, re.I) is not None)
     try:
         con.execute("SELECT 1 FROM networks LIMIT 1")  # fails early when it is not a wardrive database
@@ -82,6 +86,7 @@ def add_filter_args(ap):
     g = ap.add_argument_group("filters (all must match)")
     g.add_argument("--ssid", metavar="REGEX", help="name matches the regular expression (case ignored)")
     g.add_argument("--bssid", metavar="PREFIX", help="BSSID starts with this, e.g. aa:bb:cc")
+    g.add_argument("--vendor", metavar="REGEX", help="the maker of the device (offline IEEE list) matches; '^$' finds the unknown ones")
     g.add_argument("--security", action="append", metavar="TYPE",
                    help="OPEN, WEP, WPA, WPA2, 'WPA/WPA2', 'WPA2 EAP'... (repeatable)")
     g.add_argument("--channel", type=int, action="append", metavar="N", help="channel (repeatable)")
@@ -105,7 +110,7 @@ def build_where(args, positioned=False):
     (``--bssid`` also has its ``%`` and ``_`` escaped, because it is a prefix and not a pattern).
 
     ``positioned=True`` demands a position whatever the options say (the map needs one); ``--max-accuracy``, ``--near`` and ``--bbox`` imply it.
-    Raises ``ValueError`` for a bad ``--ssid`` expression, ``--near``, ``--bbox``, time, or for ``--positioned`` together with ``--unpositioned``.
+    Raises ``ValueError`` for a bad ``--ssid`` or ``--vendor`` expression, ``--near``, ``--bbox``, time, or for ``--positioned`` together with ``--unpositioned``.
     ``--since`` matches a network last heard on or after the time, ``--until`` one first heard before it (a bare date means the end of that day)."""
     cond, par = [], []
     if args.ssid:
@@ -118,6 +123,13 @@ def build_where(args, positioned=False):
     if args.bssid:
         cond.append("lower(bssid) LIKE ? ESCAPE '\\'")
         par.append(args.bssid.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+    if args.vendor:
+        try:
+            re.compile(args.vendor)
+        except re.error as e:
+            raise ValueError("bad --vendor expression: %s" % e)
+        cond.append("regexp(?, COALESCE(vendor(bssid), ''))")
+        par.append(args.vendor)
     if args.security:
         cond.append("security IN (%s)" % ",".join("?" * len(args.security)))
         par += [s.upper() for s in args.security]

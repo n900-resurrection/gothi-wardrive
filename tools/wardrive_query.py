@@ -4,6 +4,7 @@
     wardrive_query.py wardrive.db stats
     wardrive_query.py wardrive.db find --ssid '^cafe' --security OPEN --since 2026-12-16
     wardrive_query.py wardrive.db find --near 50.0,15.0,300 --format csv > near.csv
+    wardrive_query.py wardrive.db find --vendor 'tp-link|d-link' --security OPEN
     wardrive_query.py wardrive.db weak
     wardrive_query.py wardrive.db dups --min-aps 3
     wardrive_query.py wardrive.db sql "SELECT channel, COUNT(*) FROM networks GROUP BY 1"
@@ -18,6 +19,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import oui  # noqa: E402
 import wardrive_data as wd  # noqa: E402
 
 WEAK = ("OPEN", "WEP", "WPA")  # no encryption, a broken one, and WPA alone (TKIP only)
@@ -42,13 +44,13 @@ def out(rows, headers, fmt, file=None):
 
 
 def net_row(r):
-    return [r["bssid"], r["ssid"] or "(hidden)", r["security"], r["channel"], r["best_signal"],
+    return [r["bssid"], oui.vendor(r["bssid"]), r["ssid"] or "(hidden)", r["security"], r["channel"], r["best_signal"],
             None if r["accuracy"] is None else round(r["accuracy"]),
             r["seen"], wd.fmt_time(r["first_seen"]), wd.fmt_time(r["last_seen"]),
             r["lat"], r["lon"]]
 
 
-NET_HEADERS = ["bssid", "ssid", "security", "channel", "signal", "accuracy_m", "seen", "first", "last", "lat", "lon"]
+NET_HEADERS = ["bssid", "vendor", "ssid", "security", "channel", "signal", "accuracy_m", "seen", "first", "last", "lat", "lon"]
 SORTS = {"last": "last_seen DESC", "first": "first_seen ASC", "signal": "best_signal DESC", "seen": "seen DESC",
          "ssid": "ssid COLLATE NOCASE ASC", "accuracy": "accuracy ASC"}
 
@@ -87,6 +89,7 @@ def cmd_stats(con, a):
     sections = [("summary", ["what", "value"], summary),
                 ("by security", ["security", "networks"], count(lambda r: r["security"])),
                 ("by channel", ["channel", "networks"], count(lambda r: r["channel"])),
+                ("by vendor", ["vendor", "networks"], count(lambda r: oui.vendor(r["bssid"]) or "(unknown)")[:a.top]),
                 ("by day first heard", ["day", "networks"], sorted(count(lambda r: wd.fmt_time(r["first_seen"])[:10])))]
     if a.format == "json":
         json.dump({t: [dict(zip(h, r)) for r in rs] for t, h, rs in sections}, sys.stdout, indent=1)
@@ -154,7 +157,9 @@ def main(argv=None):
     p.add_argument("--sort", choices=sorted(SORTS), default="last")
     p.add_argument("--limit", type=int, default=0, help="at most N rows (default all)")
     p.set_defaults(run=cmd_find)
-    common(sub.add_parser("stats", help="counts by security, channel and day, positions, signal")).set_defaults(run=cmd_stats)
+    p = common(sub.add_parser("stats", help="counts by security, channel, vendor and day, positions, signal"))
+    p.add_argument("--top", type=int, default=15, metavar="N", help="how many vendors to list (default 15)")
+    p.set_defaults(run=cmd_stats)
     common(sub.add_parser("weak", help="open, WEP and WPA-only networks")).set_defaults(run=cmd_weak)
     p = common(sub.add_parser("dups", help="the same name on several access points"))
     p.add_argument("--min-aps", type=int, default=2, metavar="N")

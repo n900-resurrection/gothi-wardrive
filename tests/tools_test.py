@@ -5,6 +5,7 @@ They use pytest (fixtures, parametrization), so the file is not named test_*.py 
     python3 -m pytest tests/tools_test.py --cov=tools --cov-report=term-missing
 """
 import csv
+import gzip
 import io
 import json
 import os
@@ -16,6 +17,8 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 sys.path.insert(0, os.path.join(HERE, "..", "module", "wardrive"))
+import oui  # noqa: E402
+import oui_update  # noqa: E402
 import wardrive_data as wd  # noqa: E402
 import wardrive_map as wm  # noqa: E402
 import wardrive_query as wq  # noqa: E402
@@ -41,6 +44,16 @@ def net(bssid, ssid, security="WPA2", channel=6, signal=-60):
 
 def fix(lat, lon, accuracy=20.0):
     return {"lat": lat, "lon": lon, "alt": 100.0, "accuracy": accuracy}
+
+
+@pytest.fixture(autouse=True)
+def registry(tmp_path, monkeypatch):
+    """A tiny made-up registry in place of the shipped one: cc:00:00 belongs to "Example Maker"."""
+    path = tmp_path / "oui-test.tsv.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        f.write("# made up for the tests\nCC0000\tExample Maker\nDD0000F\tExample Sub\nDD0000FAB\tTiny Block\n")
+    monkeypatch.setattr(oui, "DEFAULT_PATH", str(path))
+    return str(path)
 
 
 @pytest.fixture
@@ -186,7 +199,7 @@ def test_select_positioned_flag_and_limit(con):
 def test_find_table_has_header_and_aligned_columns(capsys, db):
     r = run(capsys, db, "find", "--security", "OPEN", "--sort", "ssid")
     lines = r.out.splitlines()
-    assert lines[0].split()[:3] == ["bssid", "ssid", "security"]
+    assert lines[0].split()[:3] == ["bssid", "vendor", "ssid"]
     assert len(lines) == 3 and "2 network(s)" in r.err
     assert all(len(l) == len(lines[0].rstrip()) or l.rstrip() == l for l in lines)  # no trailing blanks
 
@@ -284,7 +297,7 @@ def test_map_rows_only_positioned_and_filtered(con):
     nets, _ = wm.load(con, parse("--security", "OPEN", "--max-accuracy", "9"))
     assert [n[3] for n in nets] == ["aa:00:00:00:00:01"]
     row = nets[0]
-    assert len(row) == 11 and row[0] == pytest.approx(10.0001) and row[7] == 8
+    assert len(row) == 12 and row[0] == pytest.approx(10.0001) and row[7] == 8
 
 
 def test_map_page_cannot_be_broken_out_of_by_a_name(tmp_path, db, monkeypatch):
@@ -349,3 +362,114 @@ def test_map_serve_publishes_only_the_page_on_localhost(tmp_path, monkeypatch):
         server.shutdown()
         t.join(5)
         server.server_close()
+
+
+# ---- oui.py and oui_update.py --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mac,expected", [
+    ("cc:00:00:12:34:56", "Example Maker"),
+    ("CC-00-00-12-34-56", "Example Maker"),  # other spellings and cases
+    ("cc0000123456", "Example Maker"),
+    ("cc.00.00.12.34.56", "Example Maker"),
+    ("dd:00:00:f1:23:45", "Example Sub"),  # a 28-bit block
+    ("dd:00:00:fa:b1:23", "Tiny Block"),  # a 36-bit block inside it: the longest wins
+    ("ac:11:22:33:44:55", None),  # not assigned
+    ("aa:bb:cc:dd:ee:ff", oui.LOCAL),  # the locally administered bit
+    ("02:00:00:00:00:01", oui.LOCAL),
+    ("", None), (None, None), ("cc:00:00", None), ("zz:00:00:00:00:00", None), ("cc:00:00:00:00:00:00", None),
+])
+def test_vendor_lookup(mac, expected):
+    assert oui.vendor(mac) == expected
+
+
+def test_vendor_of_a_missing_registry_is_unknown_not_an_error(tmp_path):
+    assert oui.load(str(tmp_path / "missing.gz")) == {}
+    assert oui.vendor("cc:00:00:12:34:56", str(tmp_path / "missing.gz")) is None
+
+
+def test_shipped_registry_is_complete_and_wellformed():
+    table = oui.load(os.path.join(HERE, "..", "tools", "oui.tsv.gz"))
+    assert len(table) > 30000
+    assert {len(k) for k in table} == {6, 7, 9}
+    assert all(k == k.upper() and all(c in "0123456789ABCDEF" for c in k) for k in table)
+    assert all(v == v.strip() and "\t" not in v and "\n" not in v for v in table.values())
+
+
+def write_csv(path, rows):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Registry", "Assignment", "Organization Name", "Organization Address"])
+        w.writerows(rows)
+
+
+def test_oui_update_builds_the_list_from_the_three_csv_files(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    write_csv(src / "oui.csv", [["MA-L", "001122", "  Example\tMaker,   Inc ", "somewhere"], ["MA-L", "BADHEX", "x", ""], ["MA-L", "00112", "short", ""]]
+              + [["MA-L", "%06X" % (0x100000 + i), "Filler %d" % i, ""] for i in range(10001)])
+    write_csv(src / "mam.csv", [["MA-M", "0011223", "Block Seven", ""], ["MA-M", "00112233", "too long", ""]])
+    write_csv(src / "oui36.csv", [["MA-S", "001122334", "Block Nine", ""]])
+    out = tmp_path / "out.tsv.gz"
+    n = oui_update.build(str(src), str(out))
+    assert n == 10001 + 3
+    table = oui.load(str(out))
+    assert table["001122"] == "Example Maker, Inc"  # blanks squeezed, the tab is gone
+    assert table["0011223"] == "Block Seven" and table["001122334"] == "Block Nine"
+    assert "BADHEX" not in table and "00112" not in table and "00112233" not in table
+    with gzip.open(out, "rt") as f:
+        assert f.readline().startswith("# IEEE Registration Authority")
+    assert oui.vendor("00:11:22:33:4f:ff", str(out)) == "Block Nine"  # the longest block wins
+
+
+def test_oui_update_refuses_damaged_lists_and_keeps_the_old_file(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("oui.csv", "mam.csv", "oui36.csv"):
+        write_csv(src / name, [["MA-L", "001122", "Only one", ""]])
+    out = tmp_path / "out.tsv.gz"
+    out.write_text("the old file")
+    with pytest.raises(ValueError):
+        oui_update.build(str(src), str(out))
+    assert out.read_text() == "the old file" and not (tmp_path / "out.tsv.gz.part").exists()
+
+
+def test_oui_update_main_reports_errors(tmp_path):
+    with pytest.raises(SystemExit) as e:
+        oui_update.main(["--from", str(tmp_path / "nothing"), "-o", str(tmp_path / "o.gz")])
+    assert str(e.value).startswith("error:")
+
+
+# ---- vendors in the tools --------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("argv,expected", [
+    (["--vendor", "example"], ["07", "08"]),
+    (["--vendor", "^\\(local\\)$"], ["01", "02", "03", "04", "05", "06"]),
+    (["--vendor", "^$"], []),  # no unknown vendor in the data
+    (["--vendor", "example", "--security", "OPEN"], ["08"]),
+])
+def test_vendor_filter(con, argv, expected):
+    assert bssids(con, *argv) == expected
+
+
+def test_vendor_regex_is_validated(con):
+    with pytest.raises(ValueError):
+        wd.select(con, parse("--vendor", "("))
+
+
+def test_vendor_function_in_sql(capsys, db):
+    out = json.loads(run(capsys, db, "sql", "SELECT vendor(bssid) AS v, COUNT(*) AS n FROM networks GROUP BY 1 ORDER BY 2", "--format", "json").out)
+    assert {r["v"]: r["n"] for r in out} == {"Example Maker": 2, "(local)": 6}
+
+
+def test_find_and_stats_show_the_vendor(capsys, db):
+    rows = json.loads(run(capsys, db, "find", "--format", "json", "--vendor", "maker").out)
+    assert {r["vendor"] for r in rows} == {"Example Maker"}
+    s = json.loads(run(capsys, db, "stats", "--format", "json", "--top", "1").out)
+    assert s["by vendor"] == [{"vendor": "(local)", "networks": 6}]
+    s = json.loads(run(capsys, db, "stats", "--format", "json").out)
+    assert {r["vendor"] for r in s["by vendor"]} == {"(local)", "Example Maker"}
+
+
+def test_map_rows_carry_the_vendor(con):
+    nets, _ = wm.load(con, parse("--vendor", "maker"))
+    assert {n[11] for n in nets} == {"Example Maker"}
