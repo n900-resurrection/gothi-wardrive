@@ -112,6 +112,37 @@ class Session(Base):
         s.key(keys.OK, self.g)
         self.assertIn("it did not start", s.lines())
 
+    def test_a_gps_is_asked_for_first_and_is_off_by_default(self):
+        s = wm.Session(self.ctl())
+        self.assertIn("A-GPS off (right)", s.lines())
+        s.key(keys.RIGHT, self.g)
+        self.assertIn("(learns your cell).", s.lines())
+        self.draw(s)
+        s.key(keys.BACK, self.g)                                       # no: nothing changes, the screen stays
+        self.assertFalse(wr.assisted())
+        s.key(keys.RIGHT, self.g)
+        s.key(keys.OK, self.g)
+        self.assertTrue(wr.assisted())
+        self.assertEqual(self.commands, [])                            # that OK did not start a session
+        s.key(keys.UP, self.g)
+        self.assertTrue(wr.assisted())                                 # the period keeps the other setting
+        s.key(keys.RIGHT, self.g)
+        self.assertFalse(wr.assisted())
+
+    def test_a_walk_without_gps_is_said(self):
+        ctl = self.ctl()
+        s = wm.Session(ctl)
+        s.key(keys.OK, self.g)
+        self.status(fix=False, su=1, sv=4)
+        ctl.refresh(force=True)
+        self.assertIn("no GPS, 1/4 sat", s.lines())
+        self.assertIn("saved without place", s.lines())
+        self.draw(s)
+        self.running = False
+        self.status(fixes=0)
+        ctl.refresh(force=True)
+        self.assertIn("last: 3 new, no GPS", s.lines())
+
     def test_the_period_is_set_while_stopped_and_stays_in_range(self):
         s = wm.Session(self.ctl())
         self.assertEqual(wr.period(), 7)

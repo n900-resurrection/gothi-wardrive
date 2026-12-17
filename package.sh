@@ -17,7 +17,7 @@ install -m 644 "$HERE/module/wardrive/wardrive_store.py" "$HERE/module/wardrive/
   "$STAGE/opt/gothi/modules/wardrive/"
 
 SECTION=user/utilities
-DEPENDS="gothi (>= 0.12.0), gothi-gps (>= 0.3.1), python3.11"
+DEPENDS="gothi (>= 0.16.1), gothi-gps (>= 0.3.2), python3.11"
 DISPLAY_NAME="gothi: wardriving"
 SHORT_DESC="Record Wi-Fi networks with their GPS position (passive)"
 LONG_DESC="A background session that scans for Wi-Fi networks every few seconds and stores each with the place where its signal was the strongest, in MyDocs/gothi/wardrive.

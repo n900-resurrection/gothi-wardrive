@@ -102,12 +102,13 @@ class Control:
 
 
 class Session(Scene):
-    """Start and stop (OK) and the live counters. While stopped, Up/Down set the time between two scans."""
+    """Start and stop (OK) and the live counters. While stopped, Up/Down set the time between two scans and Right switches A-GPS."""
     title = "Wardriving"
 
     def __init__(self, ctl):
         self.ctl = ctl
         self.was_running = ctl.running
+        self.asking = False              # A-GPS is being switched on: it asks a server, say so first
         self.seen_new = ctl.st.get("new", 0) if ctl.running else 0
 
     def tick(self, now, gothi):
@@ -123,7 +124,12 @@ class Session(Scene):
 
     def key(self, k, gothi):
         ctl = self.ctl
-        if k == keys.OK:
+        if self.asking:
+            if k == keys.OK:
+                run.set_setting("assisted", True)
+            if k in (keys.OK, keys.BACK, keys.LEFT):
+                self.asking = False
+        elif k == keys.OK:
             if ctl.running or ctl.busy == "stopping":
                 ctl.stop()
             else:
@@ -131,6 +137,11 @@ class Session(Scene):
                 ctl.start()
         elif k in (keys.UP, keys.DOWN) and not ctl.running and not ctl.busy:
             run.set_period(run.period() + (1 if k == keys.UP else -1))
+        elif k == keys.RIGHT and not ctl.running and not ctl.busy:
+            if run.assisted():
+                run.set_setting("assisted", False)
+            else:
+                self.asking = True
         elif k in (keys.BACK, keys.LEFT):
             gothi.pop()
 
@@ -139,18 +150,26 @@ class Session(Scene):
 
     def lines(self):
         ctl, st = self.ctl, self.ctl.st
+        if self.asking:
+            return ["A-GPS asks Google", "(learns your cell).", "OK = on, Back = no"]
         if ctl.running:
             place = "position ok" if st.get("fix") else "no position"
             if ctl.track.get("running") and ctl.track.get("distance") is not None:
                 d = ctl.track["distance"]
                 place += "  " + ("%.0f m" % d if d < 1000 else "%.2f km" % (d / 1000.0))
+            if not st.get("fix"):
+                place = "no GPS, %d/%d sat" % (st.get("su", 0), st.get("sv", 0))
             r = ["new %d, total %d" % (st.get("new", 0), st.get("networks", 0)), "heard now %d" % st.get("heard", 0), place]
+            if not st.get("fix") and st.get("scans") and not st.get("error"):
+                r.append("saved without place")
         else:
-            r = ["scan every %d s" % run.period(), "may disturb Wi-Fi", "OK = start"]
+            r = ["scan every %d s" % run.period(), "may disturb Wi-Fi", "A-GPS %s (right)" % ("on" if run.assisted() else "off"), "OK = start"]
             if ctl.failed:
                 r[1] = "it did not start"
             elif st.get("scans"):
                 r[1] = "last: %d new" % st.get("new", 0)
+                if st.get("fixes") == 0:
+                    r[1] += ", no GPS"
         if st.get("error"):
             r.append(st["error"][:21])
         return r
@@ -162,6 +181,10 @@ class Session(Scene):
         if ctl.busy:
             c.text(3, 14, "...", scale=2)
             c.text(4, 36, ctl.busy)
+            return
+        if self.asking:
+            for i, ln in enumerate(self.lines()):
+                c.text(4, 16 + i * 10, ln)
             return
         c.text(3, 13, "REC" if ctl.running else "STOP", scale=2)
         if ctl.running:

@@ -66,9 +66,24 @@ def period():
     return min(PERIOD_RANGE[1], max(PERIOD_RANGE[0], value)) if isinstance(value, int) else PERIOD
 
 
-def set_period(value):
+def set_setting(name, value):
     os.makedirs(state_dir(), exist_ok=True)
-    write_json(settings_file(), {"period": min(PERIOD_RANGE[1], max(PERIOD_RANGE[0], int(value)))})
+    write_json(settings_file(), dict(read_json(settings_file()), **{name: value}))
+
+
+def set_period(value):
+    set_setting("period", min(PERIOD_RANGE[1], max(PERIOD_RANGE[0], int(value))))
+
+
+def assisted():
+    """A-GPS for the track recorder that a session starts: off unless it was switched on (a server then learns the cell of the phone)."""
+    return read_json(settings_file()).get("assisted") is True
+
+
+def satellites(path=None):
+    """(used, in view) as the running track recorder reports them, (0, 0) without one."""
+    st = read_json(path or os.path.join(state_dir(), "gps-track.json"))
+    return (st.get("su", 0), st.get("sv", 0)) if st.get("running") else (0, 0)
 
 
 def read_fix(now, path=None, max_age=FIX_MAX_AGE):
@@ -90,12 +105,15 @@ def scan():
     """GOTHI_SCAN_CMD replaces the real scan (tests): a command that prints what iwlist would."""
     cmd = os.environ.get("GOTHI_SCAN_CMD")
     if not cmd:
-        return wifi.scan()
+        nets = wifi.scan()
+        if not nets and wifi.is_up() is False:     # otherwise a walk records nothing and says nothing
+            raise RuntimeError("Wi-Fi is off")
+        return nets
     return wifi.scan(lambda: subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=15).stdout)
 
 
 def loop(store, st, scan_fn, fix_fn, stopped, clock=time.time, sleep=time.sleep, save=lambda st: None, battery=battery_percent,
-         period=PERIOD, max_seconds=MAX_HOURS * 3600):
+         period=PERIOD, max_seconds=MAX_HOURS * 3600, sats=satellites):
     """Scan and store until stopped, the time is up or the battery is low. st is the status shown on the screen."""
     started = clock()
     while not stopped() and clock() - started < max_seconds:
@@ -110,6 +128,8 @@ def loop(store, st, scan_fn, fix_fn, stopped, clock=time.time, sleep=time.sleep,
             st["new"] += store.add(nets, fix, clock())
             store.commit()
             rows = store.rows()
+            used, view = sats()
+            st.update(su=used, sv=view, sv_max=max(view, st.get("sv_max", 0)), fixes=st.get("fixes", 0) + (fix is not None))
             st.update(scans=st["scans"] + 1, heard=len(nets), networks=len(rows), placed=sum(1 for r in rows if r["lat"] is not None),
                       fix=fix is not None, error=None)
         except Exception as e:                     # one failed scan must not end a walk
@@ -143,12 +163,12 @@ def read_pid():
         return None
 
 
-def recorder(command):
+def recorder(command, *options):
     """Run the GPS track recorder of gothi-gps: its exit code, 127 when it is not installed. GOTHI_RECORDER replaces it (tests)."""
     path = os.environ.get("GOTHI_RECORDER") or "/opt/gothi/modules/gps-track/recorder.py"
     if not os.path.exists(path):
         return 127
-    return subprocess.run([sys.executable, path, command], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    return subprocess.run([sys.executable, path, command] + list(options), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                           timeout=20).returncode
 
 
@@ -166,6 +186,7 @@ def run(ready, own_recorder, every=PERIOD):
     try:
         loop(store, st, scan, read_fix, lambda: bool(stop), save=lambda s: write_json(status_file(), s), period=every)
     finally:
+        wifi.release()                             # wlan0 as it was, when a scan had to switch it on
         store.close()
         st.update(running=False, updated=time.time())
         write_json(status_file(), st)
@@ -182,7 +203,7 @@ def start():
     if read_pid():
         return 0
     os.makedirs(state_dir(), exist_ok=True)
-    own = recorder("status") == 1 and recorder("start") == 0
+    own = recorder("status") == 1 and recorder("start", *(["--assisted"] if assisted() else [])) == 0
     r, w = os.pipe()
     if os.fork() == 0:
         os.close(r)

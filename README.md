@@ -15,6 +15,10 @@ In gothi: **Modules / Wardriving**.
 | Networks | the stored networks, the last heard first, with a detail |
 | Export | WiGLE CSV or KML into `~/MyDocs/gothi/wardrive/` |
 
+A network gets a position only when the GPS has a fix at the moment it is heard; without one the screen says so and how many satellites are used and in
+view. A cold start of the GPS takes many minutes. **A-GPS** (Right on the session screen, off by default) makes it fast, but the server, `supl.google.com`,
+learns the cell the phone is in; it needs a network connection when the session starts.
+
 A scan may disturb a connected Wi-Fi. The session goes on when gothi is closed, so stop it when you are done.
 
 From a shell:
